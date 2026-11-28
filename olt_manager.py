@@ -4,8 +4,37 @@ from datetime import datetime
 import json
 import os
 import re
+import shutil
 import textwrap
 import sys
+
+
+APP_VERSION = "1.6.1"
+COMMANDS_FILE = "olt_commands.json"
+
+
+def app_dir():
+    """Pasta dos arquivos do usuário: ao lado do executável, ou do código quando roda pelo fonte."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def resource_path(name):
+    """Caminho de um recurso embutido no executável (ou da pasta do código)."""
+    return os.path.join(
+        getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), name
+    )
+
+
+def write_json_atomic(path, data, **dump_args):
+    """Grava num arquivo temporário e só então substitui: uma queda no meio não corrompe o original."""
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, **dump_args)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
 
 
 class CommandValidator:
@@ -100,10 +129,6 @@ class CommandDocumentation:
 
     def get_common_issues(self, command):
         """Obter problemas comuns relacionados ao comando"""
-
-    def get_olt_tips(self, olt_name):
-        """Obter dicas específicas para uma OLT"""
-        return self.olt_specific_tips.get(olt_name, [])
         issues = []
         if "show" in command and "onu" in command:
             issues.append(self.common_issues["sn_not_found"])
@@ -112,18 +137,15 @@ class CommandDocumentation:
             issues.append(self.common_issues["auth_failed"])
         return issues
 
+    def get_olt_tips(self, olt_name):
+        """Obter dicas específicas para uma OLT"""
+        return self.olt_specific_tips.get(olt_name, [])
+
 
 class CommandHistory:
     def __init__(self):
         self.history = []
-        # Definir caminho do arquivo de histórico
-        if hasattr(sys, "_MEIPASS"):
-            # Se estiver rodando como executável PyInstaller
-            exe_dir = os.path.dirname(sys.executable)
-            self.history_file = os.path.join(exe_dir, "command_history.json")
-        else:
-            # Se estiver rodando como script
-            self.history_file = "command_history.json"
+        self.history_file = os.path.join(app_dir(), "command_history.json")
         self.load_history()
 
     def add_command(self, command, olt_model, category):
@@ -148,13 +170,15 @@ class CommandHistory:
 
     def save_history(self):
         try:
-            with open(self.history_file, "w", encoding="utf-8") as f:
-                json.dump(self.history, f, indent=2, ensure_ascii=False)
+            write_json_atomic(self.history_file, self.history, indent=2, ensure_ascii=False)
         except Exception:
             pass
 
     def get_recent_commands(self, limit=20):
-        return sorted(self.history, key=lambda x: x["timestamp"], reverse=True)[:limit]
+        """Retorna (posição na lista, entrada) dos mais recentes, do mais novo para o mais antigo."""
+        return sorted(
+            enumerate(self.history), key=lambda p: p[1]["timestamp"], reverse=True
+        )[:limit]
 
     def clear_all(self):
         """Limpar todo o histórico de comandos"""
@@ -165,14 +189,7 @@ class CommandHistory:
 class FavoriteCommands:
     def __init__(self):
         self.favorites = []
-        # Definir caminho do arquivo de favoritos
-        if hasattr(sys, "_MEIPASS"):
-            # Se estiver rodando como executável PyInstaller
-            exe_dir = os.path.dirname(sys.executable)
-            self.favorites_file = os.path.join(exe_dir, "favorite_commands.json")
-        else:
-            # Se estiver rodando como script
-            self.favorites_file = "favorite_commands.json"
+        self.favorites_file = os.path.join(app_dir(), "favorite_commands.json")
         self.load_favorites()
 
     def add_favorite(self, command, name, olt_model, category, params=None):
@@ -187,9 +204,17 @@ class FavoriteCommands:
         self.favorites.append(entry)
         self.save_favorites()
 
-    def remove_favorite(self, command):
-        self.favorites = [f for f in self.favorites if f["command"] != command]
+    def remove_at(self, index):
+        del self.favorites[index]
         self.save_favorites()
+
+    def filled_command(self, index):
+        """Comando do favorito com os parâmetros salvos aplicados."""
+        fav = self.favorites[index]
+        command = fav["command"]
+        for param, value in fav.get("params", {}).items():
+            command = command.replace(f"{{{param}}}", value)
+        return command
 
     def load_favorites(self):
         if os.path.exists(self.favorites_file):
@@ -203,45 +228,34 @@ class FavoriteCommands:
 
     def save_favorites(self):
         try:
-            with open(self.favorites_file, "w", encoding="utf-8") as f:
-                json.dump(self.favorites, f, indent=2, ensure_ascii=False)
+            write_json_atomic(self.favorites_file, self.favorites, indent=2, ensure_ascii=False)
         except Exception:
             pass
-
-    def is_favorite(self, command):
-        return any(f["command"] == command for f in self.favorites)
 
 
 class OLTCommandManager:
     def __init__(self, root):
         self.root = root
-        self.root.title("OLT Command Manager v1.6")
+        self.root.title(f"OLT Command Manager v{APP_VERSION}")
         self.root.geometry("1200x800")
+        self.geometry_restored = False
+        self.preferences_job = None
+        self.current_template = ""
+        self.group_notes = {}
 
         try:
-            # Definir o ícone da janela
-            if hasattr(sys, "_MEIPASS"):
-                # Se estiver rodando como executável
-                icon_path = os.path.join(sys._MEIPASS, "ico.ico")
-            else:
-                # Se estiver rodando como script
-                icon_path = os.path.join("Extras", "ico.ico")
-            self.root.iconbitmap(icon_path)
+            self.root.iconbitmap(resource_path("ico.ico"))
+        except tk.TclError as e:
+            print(f"Ícone não carregado: {e}")
 
+        try:
             # Inicializar componentes
             self.validator = CommandValidator()
             self.documentation = CommandDocumentation()
             self.history = CommandHistory()
             self.favorites = FavoriteCommands()
 
-            # Dados dos comandos
-            if hasattr(sys, "_MEIPASS"):
-                # Se estiver rodando como executável PyInstaller
-                exe_dir = os.path.dirname(sys.executable)
-                self.data_file = os.path.join(exe_dir, "olt_commands.json")
-            else:
-                # Se estiver rodando como script
-                self.data_file = "olt_commands.json"
+            self.data_file = os.path.join(app_dir(), COMMANDS_FILE)
             self.load_data()
 
             # Configuração do tema inicial antes de qualquer outra coisa
@@ -249,15 +263,7 @@ class OLTCommandManager:
             self.setup_theme()
 
             # Carregar preferências depois de inicializar o tema
-            if hasattr(sys, "_MEIPASS"):
-                # Se estiver rodando como executável PyInstaller
-                exe_dir = os.path.dirname(sys.executable)
-                self.config_file = os.path.join(exe_dir, "config_file.json")
-            else:
-                # Se estiver rodando como script
-                self.config_file = os.path.join(
-                    os.path.dirname(__file__), "config_file.json"
-                )
+            self.config_file = os.path.join(app_dir(), "config_file.json")
             self.load_preferences()  # This will update theme_var if saved
 
             # Criar interface
@@ -269,9 +275,10 @@ class OLTCommandManager:
             # Configurar evento de fechamento
             self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
-            # Handle window position update on resize/move
+            # A janela principal repassa os eventos de todos os widgets filhos: só os dela contam
             self.root.bind(
-                "<Configure>", lambda e: self.root.after(1000, self.save_preferences)
+                "<Configure>",
+                lambda e: self.schedule_save_preferences() if e.widget is self.root else None,
             )
         except Exception as e:
             messagebox.showerror("Erro", f"Erro ao iniciar a aplicação:\n{str(e)}")
@@ -291,6 +298,7 @@ class OLTCommandManager:
                 "text": "#f3f4f6",  # Texto claro neutro
                 "text_disabled": "#6b7280",  # Texto desabilitado neutro
                 "error": "#dc2626",  # Vermelho sutil
+                "error_bg": "#4a1f1f",
                 "success": "#059669",  # Verde sutil
                 "warning": "#d97706",  # Laranja sutil
                 "border": "#4b5563",  # Bordas neutras
@@ -304,6 +312,7 @@ class OLTCommandManager:
                 "text": "#334155",  # Cinza escuro para texto
                 "text_disabled": "#94a3b8",  # Cinza médio desabilitado
                 "error": "#dc2626",  # Vermelho sutil
+                "error_bg": "#fde8e8",
                 "success": "#059669",  # Verde sutil
                 "warning": "#d97706",  # Laranja sutil
                 "border": "#e2e8f0",  # Bordas muito suaves
@@ -415,7 +424,7 @@ class OLTCommandManager:
 
             style.configure(
                 "Error.TEntry",
-                fieldbackground=theme["error"] + "20",  # 20% de opacidade
+                fieldbackground=theme["error_bg"],
                 foreground=theme["text"],
             )
 
@@ -515,8 +524,6 @@ class OLTCommandManager:
             widgets.append(self.command_text)
         if hasattr(self, "editor_text") and self.editor_text is not None:
             widgets.append(self.editor_text)
-        if hasattr(self, "results_listbox") and self.results_listbox is not None:
-            widgets.append(self.results_listbox)
         # Atualizar PanedWindow se existir
         if hasattr(self, "content_frame") and self.content_frame is not None:
             try:
@@ -541,124 +548,24 @@ class OLTCommandManager:
                 continue  # Ignora erros de widgets que não suportam algumas propriedades
 
     def load_data(self):
-        """Carregar dados dos comandos"""
-        default_data = {
-            "olts": {
-                "ZTE Z600 Itaum": {
-                    "description": "OLT ZTE ITAUM ZXA10 C600",
-                    "categories": {
-                        "Gerenciamento de ONU": {
-                            "Consultar ONU": {
-                                "Por Serial Number": "show gpon onu by sn {sn}",
-                                "Detalhes da ONU": "show gpon onu detail-info gpon-olt_{slot}/{porta}/{pon} {id}",
-                                "Estado das ONUs": "show gpon onu state gpon-olt_{slot}/{porta}/{pon}",
-                            },
-                            "Atualizar ONU": {
-                                "Verificar versão": "show remote-unit information gpon_olt-{slot}/{porta}/{pon} {id}",
-                                "Atualizar ZTE": "remote-unit update-and-reboot {firmware} gpon_olt-{slot}/{porta}/{pon} {id}",
-                                "Atualizar FAST": "remote-unit update-and-reboot {firmware} gpon_olt-{slot}/{porta}/{pon} {id}",
-                                "Status atualização": "show remote-unit update-status gpon_olt-{slot}/{porta}/{pon} {id}",
-                            },
-                        },
-                        "Diagnóstico": {
-                            "Informações Ópticas": {
-                                "Info óptica PON": "show gpon optical-info gpon-olt_{slot}/{porta}/{pon}",
-                                "Níveis ópticos ONU": "show gpon onu optical-info gpon-olt_{slot}/{porta}/{pon} {id}",
-                            }
-                        },
-                        "Sistema": {
-                            "Informações Gerais": {
-                                "Versão sistema": "show version",
-                                "Lista interfaces": "show interface brief",
-                                "Arquivos firmware": "dir /datadisk0/LR0/onuver/",
-                            }
-                        },
-                    },
-                },
-                "ZTE C300 Ullyses": {
-                    "description": "OLT ZTE ULLYSES",
-                    "categories": {
-                        "Gerenciamento de ONU": {
-                            "Consultar ONU": {
-                                "Por Serial Number": "show gpon onu by sn {sn}",
-                                "Detalhes da ONU": "show gpon onu detail-info gpon-olt_{slot}/{porta}/{pon}",
-                                "MAC da ONU": "show gpon onu mac gpon-olt_{slot}/{porta}/{pon} {id}",
-                                "Status PON": "show interface gpon-olt_{slot}/{porta}/{pon}",
-                                "Config da PON": "show running-config interface gpon-olt_{slot}/{porta}/{pon}",
-                            },
-                            "Remover ONU": {
-                                "Por ID": "configure terminal\ninterface gpon-olt_{slot}/{porta}/{pon}\nno onu {id}\nexit\nexit",
-                                "Por Serial": "configure terminal\ninterface gpon-olt_{slot}/{porta}/{pon}\nno onu sn {sn}\nexit\nexit",
-                            },
-                            "Reiniciar ONU": "configure terminal\ninterface gpon-olt_{slot}/{porta}/{pon}\nonu {id} reboot\nexit\nexit",
-                            "Atualizar ONU": {
-                                "Verificar versão": "show cpe information gpon-olt_{slot}/{porta}/{pon} {id}",
-                                "Atualizar firmware": "cpe update-and-reboot {firmware} gpon-olt_{slot}/{porta}/{pon} {id}",
-                                "Status atualização": "show cpe update-status gpon-olt_{slot}/{porta}/{pon} {id}",
-                            },
-                        },
-                        "Diagnóstico": {
-                            "Informações Ópticas": {
-                                "Níveis ópticos": "show gpon onu optical-info gpon-olt_{slot}/{porta}/{pon} {id}",
-                                "Distância ONU": "show gpon onu distance gpon-olt_{slot}/{porta}/{pon} {id}",
-                                "MACs aprendidos": "show gpon onu mac-learning gpon-olt_{slot}/{porta}/{pon} {id}",
-                            },
-                            "Alarmes": "show alarm active",
-                        },
-                    },
-                },
-                "Huawei MA5800 Araquari": {
-                    "description": "OLT HUAWEI ARAQUARI",
-                    "categories": {
-                        "Gerenciamento de ONU": {
-                            "Consultar ONU": {
-                                "Resumo PON": "display ont info summary {slot}/{porta}/{pon}",
-                                "Por Serial Number": "display ont info by-sn {sn}",
-                                "Por MAC": "display ont info by-mac {mac}",
-                                "Informações detalhadas": "display ont info {slot}/{porta}/{pon} {id}",
-                                "Versão firmware": "display ont version {slot}/{porta}/{pon} {id}",
-                            },
-                            "Remover ONU": {
-                                "Verificar service-ports": "display service-port port {slot}/{porta}/{pon} ont {id}",
-                                "Remover service-port": "config\nundo service-port {index}",
-                                "Excluir ONU": "config\ninterface gpon {slot}/{porta}\nont delete {pon} {id}\nquit\nquit\nsave",
-                            },
-                            "Reiniciar ONU": "ont reset {slot} {porta} {pon} {id}",
-                        },
-                        "Diagnóstico": {
-                            "Informações Ópticas": "display ont optical-info {slot}/{porta}/{pon} {id}",
-                            "Estado portas": "display ont port state {slot}/{porta}/{pon} {id}",
-                            "Alarmes ONU": "display ont alarm {slot}/{porta}/{pon} {id}",
-                        },
-                        "Sistema": {
-                            "Informações Gerais": {
-                                "Versão sistema": "display version",
-                                "Info placas": "display board 0",
-                                "Status PON": "display interface gpon {slot}/{porta}/{pon}",
-                                "Alarmes ativos": "display alarm active all",
-                            },
-                            "Navegação": {
-                                "Modo privilegiado": "enable",
-                                "Modo configuração": "configure terminal",
-                                "Interface GPON": "interface gpon {slot}/{porta}",
-                                "Sair": "quit",
-                            },
-                        },
-                    },
-                },
-            }
-        }
-
-        if os.path.exists(self.data_file):
+        """Carregar dados dos comandos; na primeira execução, cria o arquivo a partir do embutido."""
+        if not os.path.exists(self.data_file):
             try:
-                with open(self.data_file, "r", encoding="utf-8") as f:
-                    self.data = json.load(f)
-            except:
-                self.data = default_data
-                self.save_data()
-        else:
-            self.data = default_data
-            self.save_data()
+                shutil.copyfile(resource_path(COMMANDS_FILE), self.data_file)
+            except OSError as e:
+                print(f"Não foi possível criar {self.data_file}: {e}")
+
+        try:
+            with open(self.data_file, "r", encoding="utf-8") as f:
+                self.data = json.load(f)
+        except (OSError, ValueError) as e:
+            messagebox.showerror(
+                "Erro",
+                f"Não foi possível ler {self.data_file}:\n{e}\n\n"
+                "Usando os comandos padrão. O arquivo não foi alterado.",
+            )
+            with open(resource_path(COMMANDS_FILE), "r", encoding="utf-8") as f:
+                self.data = json.load(f)
 
     def save_data(self):
         """Salvar dados no arquivo JSON"""
@@ -669,8 +576,7 @@ class OLTCommandManager:
             # Validar o JSON antes de salvar
             try:
                 self.data = json.loads(json_text)
-                with open(self.data_file, "w", encoding="utf-8") as f:
-                    json.dump(self.data, f, indent=2, ensure_ascii=False)
+                write_json_atomic(self.data_file, self.data, indent=2, ensure_ascii=False)
 
                 # Atualizar a interface após salvar
                 self.populate_tree(
@@ -1011,14 +917,13 @@ class OLTCommandManager:
             self.populate_tree(selected_olt)
             self.update_olt_tips(selected_olt)
 
-    def update_olt_tips(self, olt_name):
-        """Atualizar dicas específicas da OLT"""
+    def update_olt_tips(self, olt_name, group_notes=()):
+        """Atualizar dicas da OLT, seguidas das anotações do grupo do comando selecionado"""
         # Limpar dicas anteriores
         for widget in self.tips_frame.winfo_children():
             widget.destroy()
 
-        # Obter dicas da OLT
-        tips = self.documentation.get_olt_tips(olt_name)
+        tips = list(self.documentation.get_olt_tips(olt_name)) + list(group_notes)
 
         if tips:
             # Container principal centralizado verticalmente
@@ -1046,13 +951,15 @@ class OLTCommandManager:
                     style="Modern.TLabel",
                     font=("Segoe UI", 8),
                     foreground="gray60",
-                    anchor="w"
+                    anchor="w",
+                    wraplength=420,
                 )
                 tip_label.pack(fill="x", pady=1)
 
     def populate_tree(self, olt_name):
         """Popular a árvore com os comandos da OLT selecionada"""
         self.tree.delete(*self.tree.get_children())
+        self.group_notes = {}
 
         if olt_name not in self.data["olts"]:
             return
@@ -1067,6 +974,10 @@ class OLTCommandManager:
         """Popular árvore recursivamente"""
         if isinstance(data, dict):
             for key, value in data.items():
+                # Chaves "_dica", "_aviso" etc. são anotações do grupo, não comandos
+                if key.startswith("_"):
+                    self.group_notes.setdefault(parent, []).append(value)
+                    continue
                 if isinstance(value, dict):
                     folder_id = self.tree.insert(
                         parent, "end", text=key, open=False
@@ -1089,6 +1000,9 @@ class OLTCommandManager:
         item = selection[0]
         values = self.tree.item(item, "values")
 
+        group = item if not values else self.tree.parent(item)
+        self.update_olt_tips(self.olt_var.get(), self.group_notes.get(group, []))
+
         if values:
             command = values[0]
             self.display_command(command)
@@ -1109,11 +1023,8 @@ class OLTCommandManager:
 
         # Inserir comando (multilinha ou simples)
         self.command_text.insert(tk.END, command)
-
-        # Atualizar o status de favorito na interface (sem adicionar ícone ao texto)
-        is_favorite = hasattr(self, "favorites") and self.favorites.is_favorite(command)
-        if hasattr(self, "favorite_indicator"):
-            self.favorite_indicator.configure(text="⭐ Favorito" if is_favorite else "")
+        self.current_template = command
+        self.param_entries = {}
 
         # Limpar parâmetros anteriores
         for widget in self.params_frame.winfo_children():
@@ -1122,8 +1033,6 @@ class OLTCommandManager:
         # Encontrar parâmetros no comando
         params = re.findall(r"\{(\w+)\}", command)
         if params:
-
-            self.param_entries = {}
             unique_params = set(params)
 
             # Se temos slot, porta e pon, vamos tratá-los especialmente
@@ -1234,11 +1143,10 @@ class OLTCommandManager:
                     # Vincular evento de seleção
                     model_combo.bind("<<ComboboxSelected>>", update_firmware)
 
-                    # Definir valor inicial do firmware
+                    # Registrada antes do valor inicial, para ele já entrar no comando
+                    self.param_entries[param] = firmware_entry
                     update_firmware()
-
-                    # Usar a entry de firmware ao invés da entry original
-                    entry = firmware_entry
+                    continue
 
                 # Adicionar a entry aos parâmetros
                 self.param_entries[param] = entry
@@ -1413,13 +1321,10 @@ class OLTCommandManager:
             )
             return
 
-        item = selection[0]
-        values = self.history_list.item(item)["values"]
-        comando = values[1]  # O comando está na segunda coluna
-
-        if comando:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(comando)
+        # Cada linha tem como identificador a posição da entrada no histórico
+        comando = self.history.history[int(selection[0])]["command"]
+        self.root.clipboard_clear()
+        self.root.clipboard_append(comando)
 
     def copy_favorite_command(self):
         """Copiar comando selecionado dos favoritos"""
@@ -1430,48 +1335,16 @@ class OLTCommandManager:
             )
             return
 
-        item = selection[0]
-        values = self.favorites_list.item(item)["values"]
-        comando = values[1]  # O comando está na segunda coluna
+        # A coluna exibida tem quebras de linha só para leitura; copia o comando real
+        comando = self.favorites.filled_command(int(selection[0]))
+        self.root.clipboard_clear()
+        self.root.clipboard_append(comando)
 
-        if comando:
-            self.root.clipboard_clear()
-            self.root.clipboard_append(comando)
-
-    def search_in_data(self, data, olt_name, path, search_text, results):
-        """Buscar recursivamente nos dados"""
-        if isinstance(data, dict):
-            for key, value in data.items():
-                new_path = f"{path} → {key}" if path else key
-                self.search_in_data(value, olt_name, new_path, search_text, results)
-        elif isinstance(data, str):
-            if (
-                not search_text
-                or search_text in data.lower()
-                or search_text in path.lower()
-            ):
-                results.append({"olt": olt_name, "path": path, "command": data})
-
-    def on_result_select(self, event=None):
-        """Quando um resultado é selecionado"""
-        selection = self.results_listbox.curselection()
-        if not selection:
-            return
-
-        result_text = self.results_listbox.get(selection[0])
-        if "Nenhum comando encontrado" in result_text:
-            return
-
-        # Extrair comando do resultado
-        try:
-            command_part = result_text.split(" → ")[-1]
-            command = command_part.replace("...", "")
-
-            # Copiar para clipboard
-            self.root.clipboard_clear()
-            self.root.clipboard_append(command)
-        except:
-            pass
+    def show_in_navigation(self, command):
+        """Exibe o comando na aba Navegação e leva o usuário até ela."""
+        self.tree.selection_remove(*self.tree.selection())
+        self.display_command(command)
+        self.tree_frame.master.select(self.tree_frame)
 
     def load_editor_data(self, show_message=False):
         """Carregar dados no editor"""
@@ -1580,8 +1453,8 @@ class OLTCommandManager:
         self.history_list.pack(side="top", fill="both", expand=True, padx=5)
         x_scrollbar.pack(side="bottom", fill="x", padx=5)
 
-        # Eventos
-        self.history_list.bind("<<TreeviewSelect>>", self.on_history_select)
+        # Clique simples só seleciona (para o botão Copiar); duplo clique abre na Navegação
+        self.history_list.bind("<Double-1>", self.on_history_select)
 
         # Atualizar lista
         self.update_history_list()
@@ -1667,8 +1540,8 @@ class OLTCommandManager:
         self.favorites_list.heading("comando", text="Comando")
         self.favorites_list.heading("olt", text="OLT")
 
-        # Eventos
-        self.favorites_list.bind("<<TreeviewSelect>>", self.on_favorite_select)
+        # Clique simples só seleciona (para Copiar/Remover); duplo clique abre na Navegação
+        self.favorites_list.bind("<Double-1>", self.on_favorite_select)
         self.favorites_list.bind(
             "<Configure>", lambda e: self.adjust_favorites_columns(e)
         )
@@ -1698,10 +1571,10 @@ class OLTCommandManager:
             self.history_list.delete(item)
 
         # Adicionar itens do histórico
-        for entry in self.history.get_recent_commands():
+        for index, entry in self.history.get_recent_commands():
             date = datetime.fromisoformat(entry["timestamp"]).strftime("%d/%m/%Y %H:%M")
             self.history_list.insert(
-                "", 0, values=(date, entry["command"], entry["olt_model"])
+                "", 0, iid=str(index), values=(date, entry["command"], entry["olt_model"])
             )
 
     def update_favorites_list(self):
@@ -1713,13 +1586,9 @@ class OLTCommandManager:
         # Definir altura da linha baseada no conteúdo maior
         line_height = 20  # Altura base em pixels
 
-        # Adicionar favoritos
-        for fav in self.favorites.favorites:
-            # Criar uma versão do comando com os parâmetros preenchidos
-            command = fav["command"]
-            if "params" in fav:
-                for param, value in fav["params"].items():
-                    command = command.replace(f"{{{param}}}", value)
+        # Adicionar favoritos; cada linha tem como identificador a posição do favorito
+        for index, fav in enumerate(self.favorites.favorites):
+            command = self.favorites.filled_command(index)
 
             # Quebrar linhas longas do comando para melhor visualização
             wrapped_command = "\n".join(textwrap.wrap(command, width=80))
@@ -1730,7 +1599,10 @@ class OLTCommandManager:
 
             # Inserir item com altura ajustada
             item = self.favorites_list.insert(
-                "", "end", values=(fav["name"], wrapped_command, fav["olt_model"])
+                "",
+                "end",
+                iid=str(index),
+                values=(fav["name"], wrapped_command, fav["olt_model"]),
             )
             self.favorites_list.item(item, tags=(str(height),))
 
@@ -1782,15 +1654,7 @@ class OLTCommandManager:
         if messagebox.askyesno(
             "Confirmar", "Deseja remover este comando dos favoritos?"
         ):
-            item = selection[0]
-            values = self.favorites_list.item(item)["values"]
-            name = values[0]
-
-            # Encontrar e remover o comando
-            for fav in self.favorites.favorites:
-                if fav["name"] == name:
-                    self.favorites.remove_favorite(fav["command"])
-                    break
+            self.favorites.remove_at(int(selection[0]))
 
             # Atualizar lista
             self.update_favorites_list()
@@ -1817,93 +1681,23 @@ class OLTCommandManager:
 
         return " > ".join(path) if path else "Geral"
 
-    def on_history_select(self, event):
-        """Quando um item do histórico é selecionado"""
+    def on_history_select(self, event=None):
+        """Abre na aba Navegação o comando do histórico selecionado"""
         selection = self.history_list.selection()
-        if not selection:
-            return
+        if selection:
+            self.show_in_navigation(self.history.history[int(selection[0])]["command"])
 
-        item = selection[0]
-        values = self.history_list.item(item)["values"]
-        date = values[0]
-
-        # Encontrar o comando no histórico
-        for entry in self.history.history:
-            entry_date = datetime.fromisoformat(entry["timestamp"]).strftime(
-                "%d/%m/%Y %H:%M"
-            )
-            if entry_date == date:
-                self.display_command(entry["command"])
-                break
-
-    def on_favorite_select(self, event):
-        """Quando um favorito é selecionado"""
+    def on_favorite_select(self, event=None):
+        """Abre na aba Navegação o comando do favorito selecionado"""
         selection = self.favorites_list.selection()
-        if not selection:
-            return
-
-        item = selection[0]
-        values = self.favorites_list.item(item)["values"]
-        name = values[0]
-
-        # Encontrar o comando nos favoritos
-        for fav in self.favorites.favorites:
-            if fav["name"] == name:
-                # Exibir o comando
-                self.display_command(fav["command"])
-
-                # Extrair parâmetros do comando
-                params = set(re.findall(r"\{(\w+)\}", fav["command"]))
-
-                # Se existem parâmetros, criar ou atualizar a interface
-                if params:
-                    # Criar frame para parâmetros se não existir
-                    if (
-                        not hasattr(self, "params_frame")
-                        or not self.params_frame.winfo_exists()
-                    ):
-                        self.params_frame = ttk.Frame(
-                            self.favorites_frame,
-                            style="Modern.TFrame",
-                        )
-                        self.params_frame.pack(fill="x", padx=10, pady=(0, 10))
-                        self.param_entries = {}
-
-                    # Limpar parâmetros anteriores
-                    for widget in self.params_frame.winfo_children():
-                        widget.destroy()
-
-                    # Criar campos para cada parâmetro
-                    for param in params:
-                        frame = ttk.Frame(self.params_frame, style="Modern.TFrame")
-                        frame.pack(fill="x", padx=5, pady=2)
-
-                        ttk.Label(frame, text=f"{param}:", style="Modern.TLabel").pack(
-                            side="left", padx=(0, 5)
-                        )
-                        entry = ttk.Entry(frame)
-                        entry.pack(side="left", fill="x", expand=True)
-
-                        # Salvar referência e adicionar validação
-                        self.param_entries[param] = entry
-                        entry.bind("<KeyRelease>", self.update_command_preview)
-
-                        # Preencher valor salvo se existir
-                        if "params" in fav and param in fav["params"]:
-                            entry.insert(0, fav["params"][param])
-
-                    # Atualizar preview com os parâmetros
-                    self.update_command_preview()
-                break
+        if selection:
+            self.show_in_navigation(self.favorites.filled_command(int(selection[0])))
 
     def create_documentation_view(self):
         """Criar janela de documentação"""
         doc_window = tk.Toplevel(self.root)
         doc_window.title("Documentação do Comando")
         doc_window.geometry("600x400")
-
-        style = ttk.Style()
-        theme = self.themes[self.theme_var.get()]
 
         # Frame principal
         main_frame = ttk.Frame(doc_window, style="Modern.TFrame")
@@ -1984,19 +1778,8 @@ class OLTCommandManager:
         if not hasattr(self, "param_entries"):
             return
 
-        # Recuperar o comando original da última seleção na árvore
-        selection = self.tree.selection()
-        if selection:
-            item = selection[0]
-            values = self.tree.item(item, "values")
-            if values:
-                original_command = values[0]
-            else:
-                original_command = self.command_text.get(1.0, tk.END).strip()
-        else:
-            original_command = self.command_text.get(1.0, tk.END).strip()
-
-        command = original_command
+        # Modelo do comando exibido (da árvore, do histórico ou dos favoritos)
+        command = self.current_template
         params = {}
 
         # Processar PON ID primeiro se existir
@@ -2035,7 +1818,9 @@ class OLTCommandManager:
         # Mostrar feedback de validação
         if errors:
             for error in errors:
-                param = error.split()[2]  # Extrair nome do parâmetro
+                param = error.split()[-1]  # "Formato inválido para <parâmetro>"
+                if param in ("slot", "porta", "pon"):
+                    param = "pon_id"
                 if param in self.param_entries:
                     self.param_entries[param].configure(style="Error.TEntry")
 
@@ -2083,18 +1868,7 @@ class OLTCommandManager:
         if not hasattr(self, "param_entries"):
             return
 
-        # Recuperar o comando original da última seleção na árvore
-        selection = self.tree.selection()
-        if selection:
-            item = selection[0]
-            values = self.tree.item(item, "values")
-            if values:
-                command = values[0]
-            else:
-                command = self.command_text.get(1.0, tk.END).strip()
-        else:
-            command = self.command_text.get(1.0, tk.END).strip()
-
+        command = self.current_template
         params = {}
         pon_id_valid = False
 
@@ -2226,24 +2000,24 @@ class OLTCommandManager:
 
             preferences = {"theme": theme, "window_position": geometry, "sidebar_position": sidebar_position}
 
-            # Ensure config directory exists
-            config_dir = os.path.dirname(self.config_file)
-            if config_dir and not os.path.exists(config_dir):
-                os.makedirs(config_dir)
-
-            # Save preferences
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(preferences, f, indent=2)
+            write_json_atomic(self.config_file, preferences, indent=2)
 
         except Exception as e:
             print(f"Error saving preferences: {e}")
 
+    def schedule_save_preferences(self):
+        """Grava uma vez só, quando a janela para de mudar (arrastar gera dezenas de eventos)."""
+        if self.preferences_job:
+            self.root.after_cancel(self.preferences_job)
+        self.preferences_job = self.root.after(1000, self.run_scheduled_save)
+
+    def run_scheduled_save(self):
+        self.preferences_job = None
+        self.save_preferences()
+
     def save_sidebar_position(self, event=None):
         """Salvar posição da barra lateral quando movida"""
-        try:
-            self.root.after(500, self.save_preferences)  # Salvar após 500ms para evitar salvamentos excessivos
-        except Exception as e:
-            print(f"Error scheduling sidebar position save: {e}")
+        self.schedule_save_preferences()
 
     def get_sidebar_position(self):
         """Obter posição atual da barra lateral"""
@@ -2300,6 +2074,7 @@ class OLTCommandManager:
                         and 0 <= y <= screen_h - 100
                     ):
                         self.root.geometry(geometry)
+                        self.geometry_restored = True
                     else:
                         self.root.geometry(default_geometry)
                 except:
@@ -2325,6 +2100,8 @@ class OLTCommandManager:
 
     def on_closing(self):
         """Evento ao fechar o programa"""
+        if self.preferences_job:
+            self.root.after_cancel(self.preferences_job)
         self.save_preferences()
         self.root.destroy()
 
@@ -2334,7 +2111,10 @@ def main():
     root = tk.Tk()
     app = OLTCommandManager(root)
 
-    # Centralizar janela
+    # Centralizar só na primeira vez; depois vale a posição salva
+    if app.geometry_restored:
+        root.mainloop()
+        return
     root.update_idletasks()
     width = root.winfo_width()
     height = root.winfo_height()

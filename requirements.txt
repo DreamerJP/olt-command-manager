@@ -1,17 +1,1 @@
-# OLT Command Manager - Dependências
-# Execute: pip install -r requirements.txt
-
-# Interface gráfica (já incluído no Python padrão)
-# tkinter - GUI framework
-
-# Dependências principais
-pyperclip>=1.8.2        # Melhor suporte para clipboard
-pillow>=9.0.0           # Para ícones e imagens
-psutil>=5.9.0           # Informações do sistema
-ttkthemes>=3.2.2        # Temas adicionais para tkinter
-darkdetect>=0.7.1       # Detectar tema do sistema
-appdirs>=1.4.4          # Gerenciamento de diretórios da aplicação
-
-# Validação e documentação
-jsonschema>=4.17.3      # Validação de JSON
-markdown>=3.4.3         # Renderização de documentação
+pyinstaller==6.22.3

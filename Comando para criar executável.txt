@@ -1,1 +1,0 @@
-pyinstaller --onefile --noconsole --icon="ico.ico" --add-data "ico.ico;." --runtime-tmpdir=. olt_manager.py
