@@ -12,7 +12,7 @@ O projeto continua ativo e recebendo atualizações no novo repositório oficial
 
 ---
 
-### O que há de novo na versão atual (v1.6+)?
+### O que há de novo na versão web?
 
 - **Interface Web Nativa**: Roda direto no navegador, sem Python/Tkinter.
 - **Responsividade Total**: Funciona em Celulares e Tablets.
@@ -23,25 +23,7 @@ _Esta pasta/repositório será mantida apenas para fins de histórico e arqueolo
 
 ---
 
-## Versão 1.6.1 (revisão bônus)
-
-Revisão geral de manutenção da versão desktop. Não é uma retomada do desenvolvimento: nenhuma função nova, só correções e organização. Histórico, favoritos, preferências e comandos da 1.5/1.6 abrem sem alteração.
-
-- Favoritos de várias linhas são copiados intactos (antes viravam uma linha só, quebrada a cada 80 caracteres).
-- Duplo clique no Histórico ou nos Favoritos abre o comando na aba Navegação.
-- O Histórico abre o comando certo mesmo com vários copiados no mesmo minuto.
-- Favoritos com o mesmo nome são copiados e removidos corretamente.
-- As anotações `_dica`/`_aviso` do `olt_commands.json` aparecem na área de dicas, não mais como comandos.
-- O campo com valor inválido fica destacado.
-- O firmware escolhido entra no comando assim que o comando é aberto.
-- A aba "Problemas Comuns" da Ajuda voltou a ser preenchida.
-- A janela reabre na posição salva.
-- As preferências são gravadas uma vez ao parar de mover a janela, não dezenas de vezes.
-- Primeira abertura sem `olt_commands.json`: o arquivo é criado a partir da lista embutida, sem mensagens de erro.
-- Dados sempre na pasta do programa; arquivos gravados de forma segura.
-- Roda direto pelo código-fonte (antes fechava procurando o ícone numa pasta inexistente).
-
-Quem já tem um `olt_commands.json` continua com ele. Para receber a lista de comandos mais recente, renomeie o arquivo antigo antes de abrir a 1.6.1.
+A última versão desktop é a [1.6.1](https://github.com/DreamerJP/olt-command-manager/releases/tag/v1.6.1), uma revisão bônus só com correções.
 
 ## Gerar o executável
 
