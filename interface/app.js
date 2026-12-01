@@ -471,17 +471,17 @@ async function painelAutorizar(item) {
         </div>
       </section>
       <section class="secao"><h3>Dados</h3>
-        <div class="barra">
+        <div class="barra topo">
           <label class="campo"><span>Número</span>
             <input class="largura-curta" name="numero" type="number" min="${huawei ? 0 : 1}" max="${huawei ? 127 : 128}" value="${s.numero ?? ''}" required>
             <span class="legenda">${s.numero === null ? 'PON cheia' : `primeiro livre; ${s.ocupadas} de ${s.limite} ocupados`}</span></label>
           <label class="campo" id="campo-vlan"><span>VLAN</span>
             <input class="largura-curta" name="vlan" type="number" min="1" max="4094" value="${s.vlan ?? ''}">
             <span class="legenda">${s.vlan ? 'mais usada na PON' : 'PON sem ONU para comparar'}</span></label>
-          <span id="campos-do-perfil" class="barra"></span>
+          <span id="campos-do-perfil" class="barra topo"></span>
         </div>
         <p class="legenda" id="vlan-fixa" hidden>VLAN fixa no perfil.</p>
-        <p class="legenda" id="formato-campos" hidden>Nome e PPPoE: letras, números e . - _ @, sem espaço.</p>
+        <p class="legenda" id="formato-campos" hidden></p>
       </section>
       <div class="barra"><button class="botao-destaque" id="conferir" disabled>Conferir comandos</button></div>
       <div id="previa" class="secao"></div>
@@ -507,6 +507,9 @@ async function painelAutorizar(item) {
     $('#campos-do-perfil').innerHTML = campos.map(c => `
       <label class="campo"><span>${esc(ROTULOS_DE_CAMPO[c] || c.replace(/_/g, ' '))}</span>
         <input class="largura-media" name="campo-${esc(c)}" type="${c.includes('senha') ? 'password' : 'text'}" pattern="[\\w.@\\-]{1,64}" required></label>`).join('');
+    const rotulos = campos.map(c => ROTULOS_DE_CAMPO[c] || c.replace(/_/g, ' '));
+    const lista = rotulos.length > 1 ? `${rotulos.slice(0, -1).join(', ')} e ${rotulos.at(-1)}` : rotulos[0];
+    $('#formato-campos').textContent = campos.length ? `${lista}: letras, números e . - _ @, sem espaço.` : '';
     $('#formato-campos').hidden = !campos.length;
     // O nome gravado na OLT é o login PPPoE: acompanha o usuário até ser trocado à mão.
     const nome = form['campo-nome'];

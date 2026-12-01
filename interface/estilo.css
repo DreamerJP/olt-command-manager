@@ -142,6 +142,7 @@ main {
 
 .barra { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
 .barra.centro { align-items: center; }
+.barra.topo { align-items: flex-start; }
 .campo { display: flex; flex-direction: column; gap: 4px; }
 .campo > span:first-child { font-size: 14px; line-height: 20px; }
 .campo .legenda { max-width: 220px; }
