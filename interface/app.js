@@ -19,6 +19,7 @@ const estado = {
   busca: null,
   relatorio: null,
   pon: null,
+  ordem: {},
   registro: null,
   acompanhamentos: [],
 };
@@ -68,8 +69,19 @@ function normalizarPosicao(texto) {
   return a ? `${a}/${b}/${c}:${n}` : String(texto).trim();
 }
 
-function copiavel(texto) {
-  return `${esc(texto)}<button type="button" class="copiar" data-copiar="${esc(texto)}">Copiar</button>`;
+const ICONES = {
+  copiar: '<path d="M5.5 5.5V3a1 1 0 0 1 1-1H13a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-2.5"/><rect x="2" y="5.5" width="8.5" height="8.5" rx="1"/>',
+  copiado: '<path d="m3 8.5 3.5 3.5L13 4.5"/>',
+  falhou: '<path d="m4 4 8 8M12 4l-8 8"/>',
+};
+
+function icone(nome) {
+  return `<svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">${ICONES[nome]}</svg>`;
+}
+
+function copiavel(texto, posicao = '') {
+  const conteudo = posicao ? `<button type="button" class="link neutro mono" data-abrir="${esc(posicao)}">${esc(texto)}</button>` : esc(texto);
+  return `${conteudo}<button type="button" class="copiar" data-copiar="${esc(texto)}" title="Copiar" aria-label="Copiar ${esc(texto)}">${icone('copiar')}</button>`;
 }
 
 async function copiarTexto(texto) {
@@ -94,8 +106,9 @@ document.addEventListener('click', async evento => {
   if (!botao) return;
   evento.stopPropagation();
   const copiou = await copiarTexto(botao.dataset.copiar);
-  botao.textContent = copiou ? 'Copiado' : 'Não copiou';
-  setTimeout(() => { botao.textContent = 'Copiar'; }, 1500);
+  botao.innerHTML = icone(copiou ? 'copiado' : 'falhou');
+  botao.title = copiou ? 'Copiado' : 'Não copiou';
+  setTimeout(() => { botao.innerHTML = icone('copiar'); botao.title = 'Copiar'; }, 1500);
 }, true);
 
 function quantasOnus(n) {
@@ -134,6 +147,78 @@ window.mostrarProgresso = function (dado) {
     $('span', trilho).style.width = `${Math.round(dado.atual / dado.total * 100)}%`;
   }
 };
+
+// ---------- ordenação das tabelas ----------
+
+// O que cada coluna compara; vazio fica no fim nos dois sentidos.
+const COLUNAS = {
+  busca: {
+    olt: a => a.olt, posicao: a => a.posicao, serial: a => a.serial,
+    estado: a => estadoLegivel(a.estado), queda: a => a.ultima_queda,
+  },
+  esperando: { olt: o => o.olt, pon: o => o.pon, modelo: o => o.modelo, serial: o => o.serial },
+  pon: {
+    numero: o => o.numero, serial: o => o.serial, modelo: o => o.modelo, estado: o => estadoLegivel(o.estado),
+    onu_rx: o => o.onu_rx, olt_rx: o => o.olt_rx, alarme: o => o.alarme, nome: o => o.nome,
+  },
+  paradas: {
+    posicao: o => o.posicao, serial: o => o.serial, estado: o => estadoLegivel(o.estado), queda: o => o.ultima_queda,
+    resultado: o => resultadoNoRelatorio(o.posicao),
+  },
+  repetidas: {
+    serial: g => g.serial, posicao: g => g.copias[0].posicao, estado: g => g.copias.map(c => estadoLegivel(c.estado)).join(),
+    queda: g => g.copias.map(c => c.ultima_queda).sort().at(-1), situacao: g => g.situacao,
+    resultado: g => g.copias.map(c => resultadoNoRelatorio(c.posicao)).sort().at(-1),
+  },
+  ocupacao: { pon: p => p.pon, onus: p => p.ocupadas, ocupacao: p => p.ocupadas / p.limite },
+};
+const REDESENHAR = {
+  busca: () => desenharBusca(),
+  esperando: () => desenharEsperando(),
+  pon: () => TELAS.pon(),
+  paradas: () => desenharLinhasDoRelatorio(),
+  repetidas: () => desenharLinhasDoRelatorio(),
+  ocupacao: () => desenharRelatorio(),
+};
+const COMPARADOR = new Intl.Collator('pt-BR');
+// Compara os números da posição como número: 1/1/1:9 antes de 1/1/1:10.
+const COMPARADOR_DE_POSICAO = new Intl.Collator('pt-BR', { numeric: true });
+
+function resultadoNoRelatorio(posicao) {
+  return estado.relatorio.removidas.has(posicao) ? 'removida' : estado.relatorio.erros[posicao] || '';
+}
+
+function titulo(tabela, coluna, rotulo) {
+  const ordem = estado.ordem[tabela];
+  const sentido = ordem?.coluna === coluna ? ordem.sentido : 'none';
+  return `<th aria-sort="${sentido}"><button type="button" class="ordenar" data-tabela="${tabela}" data-coluna="${coluna}">${rotulo}</button></th>`;
+}
+
+function ordenar(tabela, lista) {
+  const ordem = estado.ordem[tabela];
+  if (!ordem) return lista;
+  const extrair = COLUNAS[tabela][ordem.coluna];
+  const texto = ['posicao', 'pon'].includes(ordem.coluna) ? COMPARADOR_DE_POSICAO : COMPARADOR;
+  const inverter = ordem.sentido === 'descending' ? -1 : 1;
+  const vazio = valor => valor === null || valor === undefined || valor === '';
+  return lista.map(item => [extrair(item), item]).sort(([a], [b]) => {
+    if (vazio(a) || vazio(b)) return vazio(a) - vazio(b);
+    return inverter * (typeof a === 'number' ? a - b : texto.compare(a, b));
+  }).map(([, item]) => item);
+}
+
+document.addEventListener('click', evento => {
+  const botao = evento.target.closest('[data-coluna]');
+  if (!botao) return;
+  const { tabela, coluna } = botao.dataset;
+  const atual = estado.ordem[tabela];
+  const sentido = atual?.coluna === coluna && atual.sentido === 'ascending' ? 'descending' : 'ascending';
+  estado.ordem[tabela] = { coluna, sentido };
+  $$('th[aria-sort]', botao.closest('tr')).forEach(th => th.setAttribute('aria-sort', 'none'));
+  botao.closest('th').setAttribute('aria-sort', sentido);
+  REDESENHAR[tabela]();
+  if (!botao.isConnected) $(`[data-tabela="${tabela}"][data-coluna="${coluna}"]`)?.focus();
+});
 
 // ---------- chamadas ao programa ----------
 
@@ -497,9 +582,10 @@ TELAS.pon = function () {
         <div class="cabecalho-secao"><h2>ONUs</h2>
           <input id="filtro-pon" class="largura-media" placeholder="Filtrar" value="${esc(p.filtro)}" spellcheck="false"></div>
         <div class="cartao rolagem"><table>
-          <thead><tr><th>Nº</th><th>Serial</th><th>Modelo</th><th>Estado</th><th>Recebido pela ONU</th>
-            ${d.tem_olt_rx ? '<th>Recebido pela OLT</th>' : ''}<th>Alarme ativo</th>
-            ${d.familia === 'huawei-ma5800' ? '<th>Nome na OLT</th>' : ''}</tr></thead>
+          <thead><tr>${titulo('pon', 'numero', 'Nº')}${titulo('pon', 'serial', 'Serial')}${titulo('pon', 'modelo', 'Modelo')}
+            ${titulo('pon', 'estado', 'Estado')}${titulo('pon', 'onu_rx', 'Recebido pela ONU')}
+            ${d.tem_olt_rx ? titulo('pon', 'olt_rx', 'Recebido pela OLT') : ''}${titulo('pon', 'alarme', 'Alarme ativo')}
+            ${d.familia === 'huawei-ma5800' ? titulo('pon', 'nome', 'Nome na OLT') : ''}</tr></thead>
           <tbody id="linhas-pon"></tbody></table></div>
         <p class="legenda">Faixa aceitável (GPON classe B+): recebido pela ONU de −8 a −27 dBm; recebido pela OLT de −8 a −28 dBm.</p>
       </section>` : ''}
@@ -513,11 +599,12 @@ TELAS.pon = function () {
   d.alarmes.filter(a => a.numero !== null).forEach(a => { alarmeDa[a.numero] = alarmeDa[a.numero] || a; });
   const desenharLinhas = () => {
     const filtro = p.filtro.toLowerCase();
-    const linhas = d.onus.filter(o => !filtro || [o.posicao, o.serial, o.modelo, o.nome, estadoLegivel(o.estado), alarmeDa[o.numero]?.alarme]
-      .some(t => String(t).toLowerCase().includes(filtro)));
+    const onus = d.onus.map(o => ({ ...o, alarme: alarmeDa[o.numero]?.alarme }));
+    const linhas = ordenar('pon', onus.filter(o => !filtro || [o.posicao, o.serial, o.modelo, o.nome, estadoLegivel(o.estado), o.alarme]
+      .some(t => String(t).toLowerCase().includes(filtro))));
     $('#linhas-pon').innerHTML = linhas.map(o => `
       <tr><td><button class="link mono" data-abrir="${esc(o.posicao)}">${o.numero}</button></td>
-      <td class="mono">${copiavel(o.serial)}</td><td>${esc(o.modelo)}</td>
+      <td class="mono">${copiavel(o.serial, o.posicao)}</td><td>${esc(o.modelo)}</td>
       <td class="${o.online ? '' : 'critico'}">${esc(estadoLegivel(o.estado))}</td>
       <td>${sinalNaTabela(o.onu_rx, -8, -27)}</td>
       ${d.tem_olt_rx ? `<td>${sinalNaTabela(o.olt_rx, -8, -28)}</td>` : ''}
@@ -527,6 +614,7 @@ TELAS.pon = function () {
       || '<tr><td colspan="8" class="vazio">Nada encontrado.</td></tr>';
     $$('#linhas-pon [data-abrir]').forEach(b => b.onclick = () => painelOnu(p.olt, b.dataset.abrir));
   };
+  REDESENHAR.pon = desenharLinhas;
   $('#filtro-pon').oninput = () => { p.filtro = $('#filtro-pon').value; desenharLinhas(); };
   $$('[data-abrir]', tela).forEach(b => b.onclick = () => painelOnu(p.olt, b.dataset.abrir));
   desenharLinhas();
@@ -788,9 +876,11 @@ function desenharBusca() {
   const r = b.resposta;
   if (r.cancelado) { destino.innerHTML = mensagem('Busca cancelada.'); return; }
   if (r.erro) { destino.innerHTML = mensagem(r.erro, true); return; }
-  const { achadas, falhas } = r.ok;
+  const { falhas } = r.ok;
+  const achadas = ordenar('busca', r.ok.achadas);
   destino.innerHTML = (achadas.length ? `<div class="cartao"><table>
-      <thead><tr><th>OLT</th><th>Posição</th><th>Serial</th><th>Estado</th><th>Última queda</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
+      <thead><tr>${titulo('busca', 'olt', 'OLT')}${titulo('busca', 'posicao', 'Posição')}${titulo('busca', 'serial', 'Serial')}
+        ${titulo('busca', 'estado', 'Estado')}${titulo('busca', 'queda', 'Última queda')}<th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
       <tr><td>${esc(a.olt)}</td><td class="mono">${esc(a.posicao)}</td><td class="mono">${copiavel(a.serial)}</td>
       <td>${esc(estadoLegivel(a.estado))}</td><td>${ultimaQueda(a)}</td>
       <td class="acao"><button class="botao-sutil" data-i="${i}">Detalhes</button></td></tr>`).join('')}</tbody></table></div>`
@@ -824,10 +914,12 @@ function desenharEsperando() {
   lado.innerHTML = `${estado.lidoEm ? `<span class="legenda">Lido às ${hora(estado.lidoEm)}</span>` : ''}
     <button class="botao" id="ler-esperando">Ler de novo</button>`;
   $('#ler-esperando').onclick = lerEsperando;
-  const { onus, falhas, aviso } = estado.esperando;
+  const { falhas, aviso } = estado.esperando;
+  const onus = ordenar('esperando', estado.esperando.onus);
   const semSenha = !oltsComAcoes(o => o.senha_guardada).length;
   destino.innerHTML = (onus.length ? `<div class="rolagem"><table>
-      <thead><tr><th>OLT</th><th>PON</th><th>Modelo</th><th>Serial</th><th class="acao"></th></tr></thead><tbody>${onus.map((o, i) => `
+      <thead><tr>${titulo('esperando', 'olt', 'OLT')}${titulo('esperando', 'pon', 'PON')}${titulo('esperando', 'modelo', 'Modelo')}
+        ${titulo('esperando', 'serial', 'Serial')}<th class="acao"></th></tr></thead><tbody>${onus.map((o, i) => `
       <tr><td>${esc(o.olt)}</td><td class="mono">${esc(o.pon)}</td>
       <td>${o.modelo ? esc(o.modelo) : '<span class="fraco">não informado pela OLT</span>'}</td>
       <td class="mono">${copiavel(o.serial)}</td><td class="acao"><button class="botao" data-i="${i}">Autorizar</button></td></tr>`).join('')}
@@ -901,10 +993,10 @@ function linhasDoRelatorio() {
   const filtro = (rel.filtro || '').toLowerCase();
   const passa = (...textos) => !filtro || textos.some(t => String(t).toLowerCase().includes(filtro));
   if (rel.tipo === 'repetidas') {
-    return rel.dados.filter(g => passa(g.serial, ...g.copias.map(c => c.posicao)))
+    return ordenar('repetidas', rel.dados.filter(g => passa(g.serial, ...g.copias.map(c => c.posicao))))
       .flatMap(g => g.copias.map((c, i) => ({ ...c, serial: g.serial, situacao: g.situacao, primeira: i === 0, ultima: i === g.copias.length - 1 })));
   }
-  return rel.dados.onus.filter(o => passa(o.serial, o.posicao));
+  return ordenar('paradas', rel.dados.onus.filter(o => passa(o.serial, o.posicao)));
 }
 
 function desenharRelatorio() {
@@ -917,7 +1009,8 @@ function desenharRelatorio() {
   if (rel.tipo === 'ocupacao') {
     destino.innerHTML = `<div class="cabecalho-secao"><h2>${esc(RELATORIOS.ocupacao)}, ${esc(rel.olt)}</h2>
         <span class="legenda">${rel.dados.length} ${rel.dados.length === 1 ? 'PON' : 'PONs'} com ONU</span></div>
-      <div class="cartao rolagem"><table><thead><tr><th>PON</th><th>ONUs</th><th>Ocupação</th></tr></thead><tbody>${rel.dados.map(p => `
+      <div class="cartao rolagem"><table><thead><tr>${titulo('ocupacao', 'pon', 'PON')}${titulo('ocupacao', 'onus', 'ONUs')}
+        ${titulo('ocupacao', 'ocupacao', 'Ocupação')}</tr></thead><tbody>${ordenar('ocupacao', rel.dados).map(p => `
         <tr><td><button class="link mono" data-pon="${esc(p.pon)}">${esc(p.pon)}</button></td><td>${p.ocupadas} de ${p.limite}</td>
         <td><div class="medidor ${p.ocupadas / p.limite > .9 ? 'alto' : ''}"><span style="width:${p.ocupadas / p.limite * 100}%"></span></div></td></tr>`).join('')}
       </tbody></table></div>`;
@@ -925,6 +1018,7 @@ function desenharRelatorio() {
     return;
   }
   const repetidas = rel.tipo === 'repetidas';
+  const coluna = (chave, rotulo) => titulo(rel.tipo, chave, rotulo);
   const total = repetidas ? `${rel.dados.length} ${rel.dados.length === 1 ? 'serial' : 'seriais'}, ${rel.dados.reduce((n, g) => n + g.copias.length, 0)} cópias`
     : quantasOnus(rel.dados.onus.length);
   destino.innerHTML = `
@@ -938,8 +1032,9 @@ function desenharRelatorio() {
     </div>
     <div id="relatorio-acao" class="secao"></div>
     <div class="cartao rolagem"><table>
-      <thead><tr><th class="selecao"></th>${repetidas ? '<th>Serial</th>' : ''}<th>Posição</th>${repetidas ? '' : '<th>Serial</th>'}
-        <th>Estado</th><th>Última queda</th>${repetidas ? '<th>Situação</th>' : ''}<th>Resultado</th></tr></thead>
+      <thead><tr><th class="selecao"></th>${repetidas ? coluna('serial', 'Serial') : ''}${coluna('posicao', 'Posição')}
+        ${repetidas ? '' : coluna('serial', 'Serial')}${coluna('estado', 'Estado')}${coluna('queda', 'Última queda')}
+        ${repetidas ? coluna('situacao', 'Situação') : ''}${coluna('resultado', 'Resultado')}</tr></thead>
       <tbody id="linhas-relatorio"></tbody></table></div>`;
   $('#filtro').oninput = () => { rel.filtro = $('#filtro').value; desenharLinhasDoRelatorio(); };
   $('#remover-marcadas').onclick = removerMarcadas;
@@ -957,9 +1052,9 @@ function desenharLinhasDoRelatorio() {
     return `<tr class="${classes}">
       <td class="selecao"><input type="checkbox" data-posicao="${esc(l.posicao)}" ${rel.marcadas.has(l.posicao) ? 'checked' : ''} ${removida ? 'disabled' : ''}
         aria-label="Selecionar ${esc(l.posicao)}"></td>
-      ${repetidas ? `<td class="mono">${l.primeira ? copiavel(l.serial) : ''}</td>` : ''}
+      ${repetidas ? `<td class="mono">${l.primeira ? copiavel(l.serial, l.posicao) : ''}</td>` : ''}
       <td><button class="link mono" data-abrir="${esc(l.posicao)}">${esc(l.posicao)}</button></td>
-      ${repetidas ? '' : `<td class="mono">${copiavel(l.serial)}</td>`}
+      ${repetidas ? '' : `<td class="mono">${copiavel(l.serial, l.posicao)}</td>`}
       <td>${esc(estadoLegivel(l.estado))}</td><td>${queda}</td>
       ${repetidas ? `<td class="${l.situacao !== 'uma online' ? 'atencao' : ''}">${l.primeira ? esc(l.situacao) : ''}</td>` : ''}
       <td>${removida ? 'removida' : rel.erros[l.posicao] ? `<span class="critico">${esc(rel.erros[l.posicao])}</span>` : ''}</td></tr>`;
