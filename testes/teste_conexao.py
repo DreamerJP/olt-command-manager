@@ -1,5 +1,6 @@
 """Testes do programa contra OLTs simuladas, do jeito que a janela chama. Uso: python testes/teste_conexao.py"""
 
+import datetime
 import faulthandler
 import json
 import socket
@@ -264,7 +265,41 @@ with tempfile.TemporaryDirectory() as tmp:
              and any(c['remover'] for g in repetidas['grupos'] for c in g['copias']), str(repetidas))
     for posicao in ('1/2/1:8', '1/2/1:9', '1/2/2:8'):
         del c600.onus[posicao]
-    conferir('relatório só para ZTE', isinstance(erro_de(s.repetidas, 'Huawei'), ErroDaAcao))
+    antes = len(hw.executadas)
+    ocupacao = s.ocupacao('Huawei')
+    conferir('ocupação Huawei: placa sem ONT e placa fora de serviço ficam de fora', ocupacao == {
+        'parcial': None, 'pons': [{'pon': '0/1/8', 'ocupadas': 1, 'limite': 128}]}
+        and [l for l in hw.executadas[antes:] if 'summary' in l] == [f'display ont info summary 0/{p}' for p in (1, 2)],
+        f'{ocupacao} {hw.executadas[antes:]}')
+    hw.onus.update({'0/1/8:70': {'serial': '4857544300A0B0C0', 'vlan': 4010, 'nome': '', 'queda': '2026-10-01 08:00:00'},
+                    '0/2/3:1': {'serial': '5A5958458C8D8E8F', 'vlan': 4010, 'nome': '', 'queda': '2026-10-02 08:00:00'},
+                    '0/2/3:2': {'serial': '5A5958458C8D8E8F', 'vlan': 4010, 'nome': '', 'queda': '-'},
+                    '0/2/4:0': {'serial': '5A59584500000001', 'vlan': 4010, 'nome': '',
+                                'queda': f'{datetime.datetime.now():%Y-%m-%d %H:%M:%S}'}})
+    repetidas = s.repetidas('Huawei')
+    conferir('repetidos Huawei: marca a cópia fora do ar e traz a queda quando nenhuma está online', repetidas == {
+        'parcial': None, 'grupos': [
+            {'serial': 'HWTC00A0B0C0', 'situacao': 'uma online', 'copias': [
+                {'posicao': '0/1/8:69', 'estado': 'online', 'remover': False, 'ultima_queda': ''},
+                {'posicao': '0/1/8:70', 'estado': 'offline', 'remover': True, 'ultima_queda': ''}]},
+            {'serial': 'ZYXE8C8D8E8F', 'situacao': 'nenhuma online', 'copias': [
+                {'posicao': '0/2/3:1', 'estado': 'offline', 'remover': False, 'ultima_queda': '2026-10-02 08:00:00'},
+                {'posicao': '0/2/3:2', 'estado': 'offline', 'remover': False, 'ultima_queda': ''}]}]}, str(repetidas))
+    paradas = s.paradas('Huawei', 30)
+    conferir('fora do ar Huawei: queda recente fica de fora e sem registro entra',
+             [(o['posicao'], o['ultima_queda']) for o in paradas['onus']] == [
+                 ('0/1/8:70', '2026-10-01 08:00:00'), ('0/2/3:1', '2026-10-02 08:00:00'), ('0/2/3:2', '')], str(paradas))
+    paradas = s.paradas('Huawei', 30, *cancelar_ao_ver('placa 0/1'))
+    conferir('fora do ar Huawei cancelado: mostra a placa já lida', [o['posicao'] for o in paradas['onus']] == ['0/1/8:70']
+             and paradas['parcial'] == {'assunto': 'placas', 'lidas': 1, 'total': 2}, str(paradas))
+    hw.placa_ocupada = True
+    conferir('falha ao ler a placa da Huawei não vira relatório', 'não devolveu as ONTs' in str(erro_de(s.ocupacao, 'Huawei')))
+    hw.placa_ocupada = False
+    hw.onts_a_mais = 1
+    conferir('leitura incompleta da Huawei não vira relatório', 'leitura incompleta' in str(erro_de(s.ocupacao, 'Huawei')))
+    hw.onts_a_mais = 0
+    for posicao in ('0/1/8:70', '0/2/3:1', '0/2/3:2', '0/2/4:0'):
+        del hw.onus[posicao]
     conferir('relatório cancelado para antes da primeira PON',
              isinstance(erro_de(s.repetidas, 'C600', parar=lambda: True), servico.Cancelado))
     conferir('leitura em todas as OLTs cancelada', isinstance(erro_de(s.esperando, parar=lambda: True), servico.Cancelado))

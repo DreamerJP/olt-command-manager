@@ -74,6 +74,8 @@ class OltSimulada:
             self.onus = {'0/1/8:69': {'serial': '4857544300A0B0C0', 'vlan': 4010, 'nome': 'cliente2'}}
             self.servicos = {4410: ('0/1/8:69', 4010), 4411: ('0/1/8:69', 4030), 4412: ('0/1/8:7', 4010)}
             self.uncfg = [('0/2/3', '5A5958458C8D8E8F', 'PX3321-T1')]
+            self.onts_a_mais = 0
+            self.placa_ocupada = False
         else:
             self.onus = {'1/2/1:5': {'serial': 'ZTEGC0000005', 'vlan': 201, 'nome': 'cliente1'},
                          '1/2/1:1': {'serial': 'ZTEGC0000001', 'vlan': 201, 'nome': 'cliente3'},
@@ -472,6 +474,39 @@ class _Shell:
                 self.escrever(f'  F/S/P                   : {fsp}\n  ONT-ID                  : {n}\n')
             else:
                 self.escrever('  Failure: The required ONT does not exist\n')
+            return
+        if linha == 'display board 0':
+            self.escrever('{ <cr>||<K> }:')
+            self.ler_tecla()
+            self.escrever('\n  SlotID  BoardName  Status          SubType0 SubType1    Online/Offline\n  0     \n'
+                          '  1       H901GPUF   Normal                           \n  2       H902GPUF   Normal                           \n'
+                          '  5       H901GPUF   Auto_find                        \n  8       H901MPLA   Active_normal                    \n'
+                          '  9       H901MPLA   Standby_normal  CKUB             \n  18      H901PILA   Normal                           \n')
+            return
+        achado = re.fullmatch(r'display board 0/(\d+)', linha)
+        if achado:
+            self.escrever('  Board Status        : Normal\n' + (
+                '  Main Board: H901PILA\n  DC Under-voltage  Status : Normal\n' if achado.group(1) == '18' else
+                '    Port   Port   min-distance   max-distance   Optical-module\n    0     GPON        0              20             Online\n'))
+            return
+        achado = re.fullmatch(r'display ont info summary (\d+/\d+)', linha)
+        if achado:
+            onts = [(*k.split(':'), o) for k, o in olt.onus.items() if k.startswith(achado.group(1) + '/')]
+            if olt.placa_ocupada:
+                self.escrever('  Failure: System is busy\n')
+                return
+            if not onts:
+                self.escrever('  Failure: The ONT does not exist\n')
+                return
+            for pon in sorted({pon for pon, _, _ in onts}):
+                da_pon = [(n, o) for p, n, o in onts if p == pon]
+                self.escrever(
+                    f'  In port {pon}, the total of ONTs are: {len(da_pon) + olt.onts_a_mais}, online: 0\n'
+                    '  ONT  Run     Last                Last                Last\n  ID   State   UpTime  DownTime  DownCause\n'
+                    + ''.join(f'  {n}    offline {o["queda"]}  {o["queda"]} dying-gasp\n' if 'queda' in o else
+                              f'  {n}    online  2026-11-30 12:05:00 2026-11-30 12:00:00 dying-gasp\n' for n, o in da_pon)
+                    + '  ONT        SN        Type          Distance Rx/Tx power  Description\n'
+                    + ''.join(f'  {n}  {o["serial"]} EG8041X7-10  2131  -18.41/2.04  {o["nome"]}\n' for n, o in da_pon))
             return
         achado = re.fullmatch(r'display ont info summary (\S+)', linha)
         if achado:

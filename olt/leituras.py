@@ -28,6 +28,8 @@ def _numero(texto):
 def consulta_de_placas(familia):
     if familia.startswith('zte'):
         return 'show card'
+    if familia == 'huawei-ma5800':
+        return 'display board 0'
     raise ComandoRecusado(f'varredura ainda não existe para a família {familia}')
 
 
@@ -48,6 +50,33 @@ def pons_da_olt(familia, saida_placas):
             continue
         for porta in range(1, int(partes[i_port]) + 1):
             pons.append(f'{partes[i_shelf]}/{partes[i_slot]}/{porta}')
+    return pons
+
+
+def placas_huawei(saida_placas):
+    """Placas em serviço do chassi 0, com ou sem PON."""
+    return [f'0/{placa}' for placa in re.findall(r'^\s*(\d{1,2})\s+[A-Z]\w+\s+Normal\b', saida_placas, re.MULTILINE)]
+
+
+def consulta_da_placa_huawei(placa):
+    return f'display board {placa}'
+
+
+def placa_tem_pon(saida):
+    return bool(re.search(r'^\s*\d{1,2}\s+\S*PON\S*\s', saida, re.MULTILINE))
+
+
+def placa_sem_ont(saida):
+    return 'The ONT does not exist' in saida
+
+
+def pons_da_placa_huawei(saida):
+    """[(pon, total informado pela OLT, {número: ONT})] do resumo da placa inteira."""
+    pons = []
+    for bloco in re.split(r'(?=In port \d+/)', saida)[1:]:
+        cabecalho = re.match(r'In port (\d+)/\s*(\d+)/\s*(\d+), the total of ONTs are:\s*(\d+)', bloco)
+        if cabecalho:
+            pons.append(('/'.join(cabecalho.group(1, 2, 3)), int(cabecalho.group(4)), resumo_huawei(bloco)))
     return pons
 
 
@@ -106,6 +135,8 @@ def repetidas(onus):
     """{serial: [posições]} só dos seriais em mais de uma posição."""
     por_serial = {}
     for posicao, serial in onus:
+        if not serial:
+            continue
         por_serial.setdefault(serial.upper(), []).append(posicao)
     return {serial: posicoes for serial, posicoes in por_serial.items() if len(posicoes) > 1}
 
@@ -268,11 +299,11 @@ def resumo_huawei(saida):
     data = r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d|-)'
     onus = {}
     for numero, estado, _, caiu, causa in re.findall(
-            rf'^\s*(\d{{1,3}})\s+(online|offline)\s+{data}\s+{data}\s*(\S*)', saida, re.MULTILINE):
+            rf'^\s*(\d{{1,3}})\s+(online|offline)\s+{data}\s+{data}[ \t]*(\S*)', saida, re.MULTILINE):
         onus[int(numero)] = {'estado': estado, 'online': estado == 'online', 'caiu': '' if caiu == '-' else caiu,
                              'causa': causa if causa != '-' else ''}
     for numero, serial, modelo, metros, rx, tx, descricao in re.findall(
-            r'^\s*(\d{1,3})\s+([0-9A-F]{16})\s+(\S+)\s+(\S+)\s+(\S+)/(\S+)\s*(.*?)\s*$', saida, re.MULTILINE):
+            r'^\s*(\d{1,3})\s+([0-9A-F]{16})\s+(\S+)\s+(\S+)\s+(\S+)/(\S+)[ \t]*(.*?)[ \t\r]*$', saida, re.MULTILINE):
         onus.setdefault(int(numero), {}).update(
             serial=serial, modelo=modelo, distancia_m=_numero(metros), onu_rx=_numero(rx), onu_tx=_numero(tx), nome=descricao)
     return onus

@@ -980,17 +980,17 @@ function desenharEsperando() {
 // ---------- relatórios ----------
 
 TELAS.relatorios = function () {
-  const zte = oltsComAcoes(o => o.familia.startsWith('zte'));
-  const atual = estado.relatorio || { tipo: 'repetidas', olt: zte[0]?.nome || '', dias: 30 };
+  const olts = oltsComAcoes();
+  const atual = estado.relatorio || { tipo: 'repetidas', olt: olts[0]?.nome || '', dias: 30 };
   tela.innerHTML = `
     <div class="pagina">
       <h1>Relatórios</h1>
       <form class="barra" id="form-relatorio">
         <label class="campo"><span>Relatório</span><select name="tipo">${Object.entries(RELATORIOS).map(([valor, nome]) =>
           `<option value="${valor}" ${valor === atual.tipo ? 'selected' : ''}>${nome}</option>`).join('')}</select></label>
-        <label class="campo"><span>OLT</span><select name="olt" ${zte.length ? '' : 'disabled'}>${opcoesDeOlt(zte, atual.olt)}</select></label>
+        <label class="campo"><span>OLT</span><select name="olt" ${olts.length ? '' : 'disabled'}>${opcoesDeOlt(olts, atual.olt)}</select></label>
         <label class="campo" id="campo-dias"><span>Há mais de (dias)</span><input class="largura-curta" name="dias" type="number" min="1" value="${atual.dias}"></label>
-        <button class="botao-destaque" id="gerar" ${zte.length ? '' : 'disabled'}>Gerar</button>
+        <button class="botao-destaque" id="gerar" ${olts.length ? '' : 'disabled'}>Gerar</button>
       </form>
       <div id="relatorio-estado"></div>
       <section class="secao" id="relatorio"></section>

@@ -202,8 +202,8 @@ class SessaoOlt:
             raise ErroDeSessao(f'a OLT recusou "{linha}": {saida.strip()[-200:]}')
         return saida
 
-    def executar(self, linha):
+    def executar(self, linha, limite=90):
         """Envia uma consulta conferida e devolve a resposta inteira."""
         conferir_consulta(linha, self.familia)
         self.canal.send(linha + '\n')
-        return self._ler()
+        return self._ler(limite=limite)

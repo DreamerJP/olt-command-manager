@@ -33,6 +33,7 @@ FAMILIAS_COM_ACOES = ('zte-c600', 'zte-c300', 'huawei-ma5800')
 CAMPOS_AUTOMATICOS = {'pon', 'numero', 'serial', 'tipo', 'vlan', 'frame', 'placa', 'porta'}
 LIMITE_DO_LOTE = 10
 ONUS_PARA_VLAN = 10
+LIMITE_DA_PLACA_S = 300
 INTERVALO_S = 15
 ESPERA_MAXIMA_S = 300
 INTERVALO_FIRMWARE_S = 20
@@ -589,34 +590,60 @@ class Servico:
 
     # ---------- relatórios ----------
 
+    def _ler_pon_zte(self, sessao, familia, pon):
+        base = leituras.onus_da_pon(self._ler(sessao, leituras.consulta_de_onus(familia, pon)))
+        if not base:
+            return []
+        estados = leituras.estados_da_pon(self._ler(sessao, leituras.consulta_de_estados(familia, pon)))
+        return [(pon, [{'posicao': p, 'serial': s, 'estado': estados.get(p, '')} for p, s in base])]
+
+    def _ler_placa_huawei(self, sessao, familia, placa):
+        saida = sessao.executar(leituras.consulta_de_estados(familia, placa), limite=LIMITE_DA_PLACA_S)
+        lidas = leituras.pons_da_placa_huawei(saida)
+        if not lidas and not leituras.placa_sem_ont(saida):
+            raise ErroDaAcao(f'a OLT não devolveu as ONTs da placa {placa}: {saida.strip()[-200:]}')
+        pons = []
+        for pon, total, resumo in lidas:
+            if len(resumo) != total:
+                raise ErroDaAcao(f'leitura incompleta da PON {pon}: {len(resumo)} de {total} ONTs; relatório não gerado')
+            if resumo:
+                pons.append((pon, [
+                    {'posicao': f'{pon}:{numero}', 'serial': serial_em_texto(ont.get('serial', '')),
+                     'estado': ont.get('estado', ''), 'ultima_queda': ont.get('caiu', '')}
+                    for numero, ont in sorted(resumo.items())]))
+        return pons
+
     def varrer(self, nome, avisar=_nada, parar=_nunca, ler_pon=None):
-        """ONUs das PONs da OLT (ZTE): serial, posição e estado. Só leitura.
-        Cancelada, devolve as PONs já lidas e "parcial". ler_pon(sessao, onus, avisar)
-        faz leituras extras na PON e devolve False se foi interrompida."""
+        """ONUs das PONs da OLT: serial, posição e estado. Só leitura. A ZTE é lida PON
+        por PON; a Huawei, placa por placa, já com a última queda. Cancelada, devolve o
+        que foi lido e "parcial". ler_pon(sessao, onus, avisar) faz leituras extras na
+        PON e devolve False se foi interrompida."""
         olt = self._olt(nome)
         familia = olt['familia']
-        if not familia.startswith('zte'):
-            raise ErroDaAcao('relatório não suportado nesta família de OLT')
         onus, ocupacao, parcial, lidas = [], [], None, 0
         with self._sessao(olt) as sessao:
-            pons = leituras.pons_da_olt(familia, self._ler(sessao, leituras.consulta_de_placas(familia)))
-            if not pons:
+            placas = self._ler(sessao, leituras.consulta_de_placas(familia))
+            if familia.startswith('zte'):
+                partes, rotulo, assunto, ler = leituras.pons_da_olt(familia, placas), 'PON', 'PONs', self._ler_pon_zte
+            else:
+                partes = [p for p in leituras.placas_huawei(placas)
+                          if leituras.placa_tem_pon(self._ler(sessao, leituras.consulta_da_placa_huawei(p)))]
+                rotulo, assunto, ler = 'placa', 'placas', self._ler_placa_huawei
+            if not partes:
                 raise ErroDaAcao('a lista de placas da OLT não mostrou nenhuma placa em serviço; relatório não gerado')
-            for indice, pon in enumerate(pons, 1):
+            for indice, parte in enumerate(partes, 1):
                 interrompida = parar()
                 if not interrompida:
-                    avisar({'texto': f'PON {pon}', 'atual': indice, 'total': len(pons)})
-                    base = leituras.onus_da_pon(self._ler(sessao, leituras.consulta_de_onus(familia, pon)))
-                    if base:
-                        estados = leituras.estados_da_pon(self._ler(sessao, leituras.consulta_de_estados(familia, pon)))
-                        da_pon = [{'posicao': p, 'serial': s, 'estado': estados.get(p, '')} for p, s in base]
+                    avisar({'texto': f'{rotulo} {parte}', 'atual': indice, 'total': len(partes)})
+                    for pon, da_pon in ler(sessao, familia, parte):
                         onus += da_pon
                         ocupacao.append({'pon': pon, 'ocupadas': len(da_pon), 'limite': 128})
-                        if ler_pon:
-                            interrompida = not ler_pon(sessao, da_pon, lambda texto, pon=pon, atual=indice: avisar(
-                                {'texto': f'{texto}; PON {pon}', 'atual': atual, 'total': len(pons)}))
+                        if ler_pon and not ler_pon(sessao, da_pon, lambda texto, pon=pon, atual=indice: avisar(
+                                {'texto': f'{texto}; PON {pon}', 'atual': atual, 'total': len(partes)})):
+                            interrompida = True
+                            break
                 if interrompida:
-                    parcial = {'assunto': 'PONs', 'lidas': lidas, 'total': len(pons)}
+                    parcial = {'assunto': assunto, 'lidas': lidas, 'total': len(partes)}
                     break
                 lidas = indice
         if parcial and not onus:
@@ -634,6 +661,7 @@ class Servico:
         varredura = self.varrer(nome, avisar, parar)
         parcial = varredura['parcial']
         estados = {o['posicao']: o['estado'] for o in varredura['onus']}
+        quedas = {o['posicao']: o['ultima_queda'] for o in varredura['onus'] if 'ultima_queda' in o}
         grupos = []
         for serial, posicoes in sorted(leituras.repetidas([(o['posicao'], o['serial']) for o in varredura['onus']]).items()):
             situacao, copias = solucao_de_repetidas([{'posicao': p, 'estado': estados.get(p, '')} for p in posicoes])
@@ -641,6 +669,9 @@ class Servico:
             grupos.append({'serial': serial, 'situacao': situacao, 'copias': copias})
         # Sem cópia online, a última queda de cada uma ajuda a decidir qual manter.
         sem_online = [c for g in grupos if g['situacao'] == 'nenhuma online' for c in g['copias']]
+        for copia in sem_online:
+            copia['ultima_queda'] = quedas.get(copia['posicao'], '')
+        sem_online = [c for c in sem_online if c['posicao'] not in quedas]
         if sem_online and not parcial:
             with self._sessao(olt) as sessao:
                 for indice, copia in enumerate(sem_online):
@@ -660,12 +691,14 @@ class Servico:
 
         def ler_quedas(sessao, da_pon, avisar_pon):
             for onu in da_pon:
-                if onu['estado'].lower() == 'working':
+                if onu['estado'].lower() in ('working', 'online'):
                     continue
-                if parar():
-                    return False
-                avisar_pon(f'última queda de {onu["posicao"]}')
-                saiu = self._ultima_queda(sessao, familia, onu['posicao'])
+                saiu = onu.get('ultima_queda')
+                if saiu is None:
+                    if parar():
+                        return False
+                    avisar_pon(f'última queda de {onu["posicao"]}')
+                    saiu = self._ultima_queda(sessao, familia, onu['posicao'])
                 if not saiu or datetime.datetime.strptime(saiu, '%Y-%m-%d %H:%M:%S') < limite:
                     resultado.append({**onu, 'ultima_queda': saiu})
             return True
