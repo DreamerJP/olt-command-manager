@@ -194,8 +194,8 @@ with tempfile.TemporaryDirectory() as tmp:
              d['online'] and d['aparelho'] == 'ZTEG F601V7.0' and d['firmware'] == 'V7.0.10P1N24' and d['sinal']['onu_rx'] == -19.8
              and d['sinal']['olt_rx'] == -21.5 and d['distancia_m'] == 1234 and d['quedas'][1]['causa'] == 'DyingGasp'
              and d['macs'] == [{'mac': '0012.3456.789a', 'vlan': 201}], str(d))
-    conferir('detalhes ZTE: senha da configuração mascarada e firmware disponível',
-             'segredo123' not in d['configuracao'] and 'fulano' in d['configuracao'] and d['pode_atualizar'], d['configuracao'])
+    conferir('detalhes ZTE: configuração completa e firmware disponível',
+             'segredo123' in d['configuracao'] and 'fulano' in d['configuracao'] and d['pode_atualizar'], d['configuracao'])
     d = s.onu('Huawei', '0/1/8:69')
     conferir('detalhes Huawei: nome, aparelho, sinal lido dentro da interface e queda',
              d['nome'] == 'cliente2' and d['aparelho'] == 'HWTC EG8041X7-10' and d['sinal']['onu_rx'] == -20.15
@@ -275,8 +275,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # ---------- reiniciar ----------
     antes = len(c300.executadas)
     previa = s.reiniciar('C300', '1/2/1:5', 'ZTEGC0000005')
-    conferir('reiniciar sem executar só mostra as linhas', previa['linhas'] == ['configure terminal', 'pon-onu-mng gpon-onu_1/2/1:5', 'reboot']
-             and not alteradas(c300, antes), str(alteradas(c300, antes)))
+    conferir('reiniciar sem executar: mostra sem conectar', previa['linhas'] == ['configure terminal', 'pon-onu-mng gpon-onu_1/2/1:5', 'reboot']
+             and len(c300.executadas) == antes, str(c300.executadas[antes:]))
     erro = erro_de(s.reiniciar, 'C300', '1/2/1:5', 'ZTEGC0000009', executar=True)
     conferir('reiniciar com serial errado não faz nada', 'não ZTEGC0000009' in str(erro) and not alteradas(c300, antes), repr(erro))
     c300.offline = True
@@ -309,14 +309,21 @@ with tempfile.TemporaryDirectory() as tmp:
     # ---------- remover ----------
     antes = len(c600.executadas)
     previa = s.remover('C600', '1/2/1:5', 'ZTEGC0000005')
-    conferir('remover sem executar só mostra', previa['linhas'] == ['configure terminal', 'interface gpon_olt-1/2/1', 'no onu 5']
-             and not alteradas(c600, antes))
+    conferir('remover ZTE sem executar: mostra sem conectar', previa['linhas'] == ['configure terminal', 'interface gpon_olt-1/2/1', 'no onu 5']
+             and len(c600.executadas) == antes)
+    erro = erro_de(s.remover, 'C600', '1/2/1:5', 'ZTEGC0000009', executar=True)
+    conferir('remover com serial errado não faz nada', 'não ZTEGC0000009' in str(erro) and not alteradas(c600, antes), repr(erro))
     r = s.remover('C600', '1/2/1:5', 'ZTEGC0000005', executar=True)
     conferir('remover ZTE: só configure, interface da PON e no onu', alteradas(c600, antes) == previa['linhas'] and r['removida']
              and '1/2/1:5' not in c600.onus, str(alteradas(c600, antes)))
     registro = texto_do_registro(pasta)
-    conferir('remover: configuração anterior guardada e mascarada', 'configuração antes de remover 1/2/1:5' in registro
-             and 'tcont 1 profile INTERNET' in registro and 'segredo123' not in registro, registro[-400:])
+    conferir('remover: configuração anterior guardada completa', 'configuração antes de remover 1/2/1:5' in registro
+             and 'tcont 1 profile INTERNET' in registro and 'segredo123' in registro, registro[-400:])
+    antes = len(hw.executadas)
+    previa = s.remover('Huawei', '0/1/8:69', '4857544300A0B0C0')
+    conferir('remover Huawei sem executar: lê as portas de serviço e não altera', previa['linhas'] ==
+             ['config', 'undo service-port 4410', 'undo service-port 4411', 'interface gpon 0/1', 'ont delete 8 69', 'quit']
+             and not alteradas(hw, antes) and '0/1/8:69' in hw.onus, f'{previa} {alteradas(hw, antes)}')
     antes = len(hw.executadas)
     r = s.remover('Huawei', '0/1/8:69', '4857544300A0B0C0', executar=True)
     conferir('remover Huawei: portas de serviço da própria ONT e depois a ONT',
@@ -340,7 +347,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     antes = len(c600.executadas)
     previa = s.autorizar('C600', '1/2/1', 5, 'ZTEGC0000005', 'PONTE', 201, {'nome': 'cliente1'})
-    conferir('autorizar sem executar só mostra', len(previa['linhas']) == 17 and not alteradas(c600, antes))
+    conferir('autorizar sem executar: mostra sem conectar', len(previa['linhas']) == 17 and len(c600.executadas) == antes)
     antes = len(c600.executadas)
     erro = erro_de(s.autorizar, 'C600', '1/2/1', 5, 'ZTEGC0000005', 'PERIGOSO', 201, {'nome': 'cliente1'}, executar=True)
     conferir('perfil com linha proibida recusado antes de conectar', isinstance(erro, ComandoRecusado) and len(c600.executadas) == antes, repr(erro))
@@ -371,8 +378,8 @@ with tempfile.TemporaryDirectory() as tmp:
                  'service 1 gemport 1 vlan 201',
                  'wan-ip 1 ipv4 mode pppoe username cliente1 password segredo9 vlan-profile INT-201 host 1', 'exit']
              and r['online'] and c600.onus['1/2/1:5']['serial'] == 'ZTEGC0000005', str(alteradas(c600, antes)))
-    conferir('autorizar: senha do PPPoE mascarada no que volta para a tela e no registro',
-             'segredo9' not in json.dumps(r) and 'segredo9' not in texto_do_registro(pasta))
+    conferir('autorizar: comandos completos no que volta para a tela e no registro',
+             'segredo9' in json.dumps(r) and 'segredo9' in texto_do_registro(pasta))
     antes = len(hw.executadas)
     r = s.autorizar('Huawei', '0/1/8', 69, 'HWTC00A0B0C0', 'PONTE HW', 4010, {'nome': 'cliente2'}, executar=True)
     conferir('autorizar Huawei: serial vai em hexadecimal e porta de serviço é criada',

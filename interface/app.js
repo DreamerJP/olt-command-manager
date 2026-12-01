@@ -127,6 +127,47 @@ function progresso(texto, cancelar = false) {
   </div>`;
 }
 
+const VER_COMANDOS = '<details class="configuracao" data-comandos><summary>Ver comandos</summary><div></div></details>';
+
+// montar() devolve o texto dos comandos ou { aviso }. Só é chamada com a seção aberta;
+// vale a resposta do último pedido, porque parte das leituras passa pela OLT.
+function ligarComandos(secao, montar) {
+  const destino = $('div', secao);
+  let ultimo = 0;
+  const atualizar = async () => {
+    const pedido = ++ultimo;
+    if (!secao.open) return;
+    const demora = setTimeout(() => { if (pedido === ultimo) destino.innerHTML = '<p class="legenda">Lendo na OLT</p>'; }, 300);
+    const texto = await montar();
+    clearTimeout(demora);
+    if (pedido !== ultimo) return;
+    destino.innerHTML = typeof texto === 'string' ? `<pre class="comandos">${esc(texto)}</pre>` : `<p class="legenda">${esc(texto.aviso)}</p>`;
+  };
+  secao.ontoggle = atualizar;
+  return atualizar;
+}
+
+function comandosDeRemocao() {
+  const lidos = new Map();
+  const chave = i => `${i.olt} ${i.posicao} ${i.serial}`;
+  return async itens => {
+    if (!itens.length) return { aviso: 'Nenhuma ONU selecionada.' };
+    const faltam = itens.filter(i => !lidos.has(chave(i)));
+    const r = faltam.length ? await api('remover_lote', faltam, false) : { ok: [] };
+    if (r.erro) return { aviso: r.erro };
+    const textos = new Map(r.ok.map(i => [chave(i), i.erro || i.linhas.join('\n')]));
+    r.ok.filter(i => !i.erro).forEach(i => lidos.set(chave(i), textos.get(chave(i))));
+    return itens.map(i => `# ${chave(i)}\n${lidos.get(chave(i)) ?? textos.get(chave(i))}`).join('\n\n');
+  };
+}
+
+function resultadoDaRemocao(itens) {
+  const removidas = itens.filter(i => i.removida).length;
+  const comErro = itens.length - removidas;
+  return (removidas ? mensagem(`${quantasOnus(removidas)} ${removidas === 1 ? 'removida' : 'removidas'} da OLT.`) : '')
+    + (comErro ? mensagem(`${quantasOnus(comErro)} sem confirmação de remoção. Motivo na coluna Resultado.`, true) : '');
+}
+
 function ligarCancelar(raiz) {
   $$('[data-cancelar]', raiz).forEach(b => b.onclick = () => {
     b.disabled = true;
@@ -429,6 +470,7 @@ async function painelOnu(nomeOlt, posicao) {
           <button class="botao" data-acao="remover">Remover</button>
         </div>
         <div id="acao" class="secao"></div>
+        ${VER_COMANDOS}
       </section>
       <section class="secao" id="outras-posicoes">${progresso('Procurando o serial nas OLTs')}</section>
       ${d.quedas?.length ? `<section class="secao"><h3>Entradas e quedas</h3><div class="cartao"><table>
@@ -442,7 +484,15 @@ async function painelOnu(nomeOlt, posicao) {
     </div>`;
   $('[data-fechar]', painel).onclick = fecharPainel;
   $('[data-pon]', painel).onclick = () => { fecharPainel(); abrirPon(d.olt, pon); };
-  $$('[data-acao]', painel).forEach(b => b.onclick = () => prepararAcao(b.dataset.acao, d));
+  $$('[data-acao]', painel).forEach(b => b.onclick = () => executarAcao(b.dataset.acao, d));
+  ligarComandos($('#botoes-acao ~ [data-comandos]', painel), async () => {
+    const acoes = ['reiniciar', ...(d.pode_atualizar ? ['atualizar'] : []), 'remover'];
+    const textos = await Promise.all(acoes.map(async acao => {
+      const r = await api(acao, d.olt, d.posicao, d.serial, false);
+      return `# ${ACOES[acao].nome}\n${r.erro || r.ok.linhas.join('\n')}`;
+    }));
+    return textos.join('\n\n');
+  });
   procurarOutrasPosicoes(d);
 }
 
@@ -459,8 +509,12 @@ async function procurarOutrasPosicoes(d) {
       <th>OLT</th><th>Posição</th><th>Estado</th><th>Última queda</th><th>Resultado</th></tr></thead><tbody></tbody></table></div>
     <div class="barra centro"><button class="botao" data-remover-copias>Remover selecionadas</button>
       <span class="legenda" data-contagem></span></div>
-    <div class="secao" data-previa></div>${falhas}`;
-  const previa = $('[data-previa]', area);
+    <div class="secao" data-resultado></div>
+    ${VER_COMANDOS}${falhas}`;
+  const resultado = $('[data-resultado]', area);
+  const marcadas = () => copias.filter(c => c.marcada).slice(0, LIMITE_DO_LOTE).map(({ olt, posicao, serial }) => ({ olt, posicao, serial }));
+  const montar = comandosDeRemocao();
+  const atualizarComandos = ligarComandos($('[data-comandos]', area), () => montar(marcadas()));
   let ocupado = false;
   const restantes = () => copias.filter(c => c.resultado !== 'removida');
   const desenhar = () => {
@@ -478,40 +532,28 @@ async function procurarOutrasPosicoes(d) {
     todas.disabled = ocupado || !restantes().length;
     todas.checked = !!restantes().length && restantes().every(c => c.marcada);
     $$('[data-i]', area).forEach(caixa => caixa.onchange = () => { copias[caixa.dataset.i].marcada = caixa.checked; desenhar(); });
+    if (!ocupado) atualizarComandos();
   };
-  const liberar = () => { ocupado = false; previa.innerHTML = ''; desenhar(); };
   const anotar = resultados => resultados.forEach(res => {
     const copia = copias.find(c => c.olt === res.olt && c.posicao === res.posicao);
-    Object.assign(copia, { resultado: res.erro || (res.removida ? 'removida' : ''), erro: !!res.erro, marcada: !res.erro && !res.removida });
+    Object.assign(copia, { resultado: res.erro || 'removida', erro: !!res.erro, marcada: false });
   });
-  const semResultado = lista => lista.map(({ olt, posicao, serial }) => ({ olt, posicao, serial }));
   $('[data-todas]', area).onchange = evento => { restantes().forEach(c => { c.marcada = evento.target.checked; }); desenhar(); };
   $('[data-remover-copias]', area).onclick = async () => {
-    const itens = semResultado(copias.filter(c => c.marcada).slice(0, LIMITE_DO_LOTE));
+    const itens = marcadas();
     ocupado = true;
     desenhar();
-    previa.innerHTML = progresso(`Conferindo ${quantasOnus(itens.length)}`);
-    const conferidas = await api('remover_lote', itens, false);
-    if (conferidas.erro) { liberar(); previa.innerHTML = mensagem(conferidas.erro, true); return; }
-    anotar(conferidas.ok);
-    const prontas = conferidas.ok.filter(i => !i.erro);
-    if (!prontas.length) { liberar(); return; }
+    resultado.innerHTML = progresso(`Removendo ${quantasOnus(itens.length)}`);
+    const fim = await api('remover_lote', itens, true);
+    ocupado = false;
+    if (fim.erro) { desenhar(); resultado.innerHTML = mensagem(fim.erro, true); return; }
+    anotar(fim.ok);
+    estado.esperando = null;
+    fim.ok.filter(i => i.removida).forEach(i => AO_REMOVER.forEach(funcao => funcao(i.olt, i.posicao)));
+    if (!area.isConnected) return;
+    if (copias.some(c => c.esta && c.resultado === 'removida')) encerrarAcoes();
     desenhar();
-    previa.innerHTML = `<pre class="comandos">${esc(prontas.map(i => `# ${i.olt} ${i.posicao} ${i.serial}\n${i.linhas.join('\n')}`).join('\n\n'))}</pre>
-      <div class="barra"><button class="botao-destaque" data-confirmar-copias>Remover ${quantasOnus(prontas.length)} agora</button>
-      <button class="botao" data-desistir-copias>Cancelar</button></div>`;
-    $('[data-desistir-copias]', previa).onclick = liberar;
-    $('[data-confirmar-copias]', previa).onclick = async () => {
-      previa.innerHTML = progresso('Removendo');
-      const fim = await api('remover_lote', semResultado(prontas), true);
-      if (fim.erro) { liberar(); previa.innerHTML = mensagem(fim.erro, true); return; }
-      anotar(fim.ok);
-      estado.esperando = null;
-      fim.ok.filter(i => i.removida).forEach(i => AO_REMOVER.forEach(funcao => funcao(i.olt, i.posicao)));
-      if (!area.isConnected) return;
-      if (copias.some(c => c.esta && c.resultado === 'removida')) $$('#botoes-acao button').forEach(b => { b.disabled = true; });
-      liberar();
-    };
+    resultado.innerHTML = resultadoDaRemocao(fim.ok);
   };
   anotarRemocaoNoPainel = (olt, posicao) => {
     const copia = copias.find(c => c.olt === olt && c.posicao === posicao);
@@ -621,37 +663,33 @@ TELAS.pon = function () {
 };
 
 const ACOES = {
-  reiniciar: { confirmar: 'Reiniciar agora', enviando: 'Enviando o reinício' },
-  atualizar: { confirmar: 'Atualizar agora', enviando: 'Enviando a atualização' },
-  remover: { confirmar: 'Remover agora', enviando: 'Removendo' },
+  reiniciar: { nome: 'Reiniciar', enviando: 'Enviando o reinício' },
+  atualizar: { nome: 'Atualizar', enviando: 'Enviando a atualização' },
+  remover: { nome: 'Remover', enviando: 'Removendo' },
 };
 
-async function prepararAcao(acao, d) {
+async function executarAcao(acao, d) {
   const area = $('#acao');
   const botoes = $$('#botoes-acao button');
   const travar = valor => botoes.forEach(b => { b.disabled = valor || (b.dataset.acao !== 'remover' && !d.online); });
   travar(true);
-  area.innerHTML = progresso('Conferindo a ONU');
-  const previa = await api(acao, d.olt, d.posicao, d.serial, false);
-  if (previa.erro) { area.innerHTML = mensagem(previa.erro, true); travar(false); return; }
-  area.innerHTML = `${previa.ok.de ? `<p>Firmware ${esc(previa.ok.de)} para ${esc(previa.ok.para)}</p>` : ''}
-    <pre class="comandos">${esc(previa.ok.linhas.join('\n'))}</pre>
-    <div class="barra"><button class="botao-destaque" id="confirmar">${ACOES[acao].confirmar}</button>
-    <button class="botao" id="desistir">Cancelar</button></div>`;
-  $('#desistir', area).onclick = () => { area.innerHTML = ''; travar(false); };
-  $('#confirmar').onclick = async () => {
-    area.innerHTML = progresso(ACOES[acao].enviando);
-    const r = await api(acao, d.olt, d.posicao, d.serial, true);
-    if (r.erro) { area.innerHTML = mensagem(r.erro, true); return; }
-    if (acao === 'remover') {
-      area.innerHTML = mensagem('ONU removida da OLT.');
-      AO_REMOVER.forEach(funcao => funcao(d.olt, d.posicao));
-      estado.esperando = null;
-      return;
-    }
-    area.innerHTML = mensagem('Comando enviado. ONU em acompanhamento.');
-    atualizarAcompanhamentos();
-  };
+  area.innerHTML = progresso(ACOES[acao].enviando);
+  const r = await api(acao, d.olt, d.posicao, d.serial, true);
+  if (r.erro) { area.innerHTML = mensagem(r.erro, true); travar(false); return; }
+  if (acao === 'remover') {
+    area.innerHTML = mensagem('ONU removida da OLT.');
+    AO_REMOVER.forEach(funcao => funcao(d.olt, d.posicao));
+    estado.esperando = null;
+    if (area.isConnected) encerrarAcoes();
+    return;
+  }
+  area.innerHTML = mensagem('Comando enviado. ONU em acompanhamento.');
+  atualizarAcompanhamentos();
+}
+
+function encerrarAcoes() {
+  $$('#botoes-acao button').forEach(b => { b.disabled = true; });
+  $('#botoes-acao ~ [data-comandos]').hidden = true;
 }
 
 // ---------- painel: autorizar ----------
@@ -697,19 +735,35 @@ async function painelAutorizar(item) {
         </div>
         <p class="legenda" id="vlan-fixa" hidden>VLAN fixa no perfil.</p>
       </section>
-      <div class="barra"><button class="botao-destaque" id="conferir" disabled>Conferir comandos</button></div>
-      <div id="previa" class="secao"></div>
+      <div class="barra"><button class="botao-destaque" id="autorizar-agora" disabled>Autorizar</button></div>
+      <div id="resultado-autorizar" class="secao"></div>
+      ${VER_COMANDOS}
     </form>`;
 
   const form = $('#form-autorizar');
   const escolhido = () => s.perfis[Number(form.perfil.value)];
   // Registro antigo do serial na mesma OLT impede a autorização até ser removido.
   let bloqueado = true;
-  const pronto = () => {
+  let enviada = false;
+  const pedido = () => {
     const p = escolhido();
-    $('#conferir').disabled = bloqueado || !form.numero.value || (p.usa_vlan && !form.vlan.value)
-      || p.campos.some(c => !form[`campo-${c}`].value.trim());
-    $('#previa').innerHTML = '';
+    const campos = Object.fromEntries(p.campos.map(c => [c, form[`campo-${c}`].value.trim()]));
+    return [item.olt, item.pon, Number(form.numero.value), item.serial, p.nome, p.usa_vlan ? form.vlan.value : '', campos];
+  };
+  const faltaPreencher = () => {
+    const p = escolhido();
+    return !form.numero.value || (p.usa_vlan && !form.vlan.value) || p.campos.some(c => !form[`campo-${c}`].value.trim());
+  };
+  const atualizarComandos = ligarComandos($('[data-comandos]', form), async () => {
+    if (faltaPreencher()) return { aviso: 'Há campos por preencher.' };
+    const r = await api('autorizar', ...pedido(), false);
+    return r.erro ? { aviso: r.erro } : r.ok.linhas.join('\n');
+  });
+  const pronto = () => {
+    if (enviada) return;
+    $('#autorizar-agora').disabled = bloqueado || faltaPreencher();
+    $('#resultado-autorizar').innerHTML = '';
+    atualizarComandos();
   };
   procurarRegistrosAntigos(item, valor => { bloqueado = valor; pronto(); });
   const desenharCampos = () => {
@@ -721,7 +775,7 @@ async function painelAutorizar(item) {
     $('#campos-do-perfil').innerHTML = campos.map(c => `
       <label class="campo"><span>${esc(ROTULOS_DE_CAMPO[c] || c.replace(/_/g, ' '))}</span>
         <input class="largura-media" name="campo-${esc(c)}" ${c.includes('senha')
-          ? 'type="password" pattern="[!#-:&lt;-&gt;@-~]{1,64}" title="Sem espaço, acento, aspas, ? ou ;"'
+          ? 'type="text" spellcheck="false" pattern="[!#-:&lt;-&gt;@-~]{1,64}" title="Sem espaço, acento, aspas, ? ou ;"'
           : 'type="text" pattern="[\\w.@\\-]{1,64}" title="Letras, números e . - _ @"'} required></label>`).join('');
     // O nome gravado na OLT é o login PPPoE: acompanha o usuário até ser trocado à mão.
     const nome = form['campo-nome'];
@@ -737,36 +791,32 @@ async function painelAutorizar(item) {
   $$('input[name="perfil"]', form).forEach(r => r.onchange = desenharCampos);
   desenharCampos();
 
-  const pedido = () => {
-    const p = escolhido();
-    const campos = Object.fromEntries(p.campos.map(c => [c, form[`campo-${c}`].value.trim()]));
-    return [item.olt, item.pon, Number(form.numero.value), item.serial, p.nome, p.usa_vlan ? form.vlan.value : '', campos];
-  };
   form.onsubmit = async evento => {
     evento.preventDefault();
-    if (!form.reportValidity()) return;
-    const previa = $('#previa');
-    $('#conferir').disabled = true;
-    previa.innerHTML = progresso('Conferindo a posição e o serial');
-    const r = await api('autorizar', ...pedido(), false);
-    $('#conferir').disabled = false;
-    if (r.erro) { previa.innerHTML = mensagem(r.erro, true); return; }
-    previa.innerHTML = `<pre class="comandos">${esc(r.ok.linhas.join('\n'))}</pre>
-      <div class="barra"><button type="button" class="botao-destaque" id="autorizar-agora">Autorizar agora</button></div>`;
-    $('#autorizar-agora').onclick = async () => {
-      $$('input, button:not([data-fechar])', form).forEach(e => e.disabled = true);
-      previa.innerHTML = progresso('Enviando o perfil');
-      const fim = await api('autorizar', ...pedido(), true);
-      if (fim.erro) { previa.innerHTML = mensagem(fim.erro, true); return; }
-      if (estado.esperando) {
-        estado.esperando.onus = estado.esperando.onus.filter(o => !(o.olt === item.olt && o.serial === item.serial));
-        if (estado.telaAtual === 'inicio') desenharEsperando();
-      }
-      previa.innerHTML = `${mensagem(`Autorizada em ${fim.ok.posicao}. ONU em acompanhamento.`)}
-        <div class="barra"><button type="button" class="botao" id="ver-onu">Detalhes da ONU</button></div>`;
-      $('#ver-onu').onclick = () => painelOnu(item.olt, fim.ok.posicao);
-      atualizarAcompanhamentos();
-    };
+    if (enviada || $('#autorizar-agora').disabled || !form.reportValidity()) return;
+    const resultado = $('#resultado-autorizar');
+    const dados = pedido();
+    enviada = true;
+    $$('input, button', form).forEach(e => { e.disabled = true; });
+    resultado.innerHTML = progresso('Conferindo e enviando o perfil');
+    const fim = await api('autorizar', ...dados, true);
+    if (fim.erro) {
+      if (!form.isConnected) return;
+      enviada = false;
+      $$('input', form).forEach(e => { e.disabled = false; });
+      pronto();
+      resultado.innerHTML = mensagem(fim.erro, true);
+      return;
+    }
+    if (estado.esperando) {
+      estado.esperando.onus = estado.esperando.onus.filter(o => !(o.olt === item.olt && o.serial === item.serial));
+      if (estado.telaAtual === 'inicio') desenharEsperando();
+    }
+    atualizarAcompanhamentos();
+    if (!form.isConnected) return;
+    resultado.innerHTML = `${mensagem(`Autorizada em ${fim.ok.posicao}. ONU em acompanhamento.`)}
+      <div class="barra"><button type="button" class="botao" id="ver-onu">Detalhes da ONU</button></div>`;
+    $('#ver-onu').onclick = () => painelOnu(item.olt, fim.ok.posicao);
   };
 }
 
@@ -784,38 +834,33 @@ async function procurarRegistrosAntigos(item, bloquear) {
   const achadas = r.ok.achadas.map(a => ({ ...a, situacao: '' }));
   const falhas = r.ok.falhas;
   if (!achadas.length && !falhas.length) { area.innerHTML = ''; area.hidden = true; bloquear(false); return; }
+  area.innerHTML = `<div class="secao"></div>${achadas.length ? VER_COMANDOS : ''}`;
+  const lista = $('.secao', area);
+  const montar = comandosDeRemocao();
+  const restantes = () => achadas.filter(a => a.situacao !== 'removida').map(({ olt, posicao }) => ({ olt, posicao, serial: item.serial }));
+  const atualizarComandos = achadas.length ? ligarComandos($('[data-comandos]', area), () => montar(restantes())) : () => {};
   const desenhar = () => {
     const pendenteNaOlt = achadas.some(a => a.olt === item.olt && a.situacao !== 'removida');
     bloquear(pendenteNaOlt);
-    area.innerHTML = (achadas.length ? `<h3>Serial já gravado</h3>
+    lista.innerHTML = (achadas.length ? `<h3>Serial já gravado</h3>
       <p class="legenda">Registros antigos do mesmo serial; a ONU está esperando autorização em ${esc(item.olt)}, PON ${esc(item.pon)}.
         ${pendenteNaOlt ? 'Autorização bloqueada enquanto houver registro nesta OLT.' : ''}</p>
       <div class="cartao"><table><thead><tr><th>OLT</th><th>Posição</th><th>Estado</th><th>Resultado</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
         <tr class="${a.situacao === 'removida' ? 'removida' : ''}"><td>${esc(a.olt)}</td>
         <td class="mono">${esc(a.posicao)}</td><td>${esc(estadoLegivel(a.estado))}</td>
         <td class="quebra ${a.erro ? 'critico' : ''}">${esc(a.situacao)}</td>
-        <td class="acao">${a.situacao === 'removida' ? '' : `<button class="botao" data-remover="${i}">Remover</button>`}</td></tr>
-        ${a.previa ? `<tr class="linha-detalhe"><td colspan="5"><pre class="comandos">${esc(a.previa.join('\n'))}</pre>
-          <div class="barra" style="margin-top:8px"><button class="botao-destaque" data-confirmar="${i}">Remover agora</button>
-          <button class="botao" data-desistir="${i}">Cancelar</button></div></td></tr>` : ''}`).join('')}
+        <td class="acao">${a.situacao === 'removida' ? '' : `<button class="botao" data-remover="${i}" ${a.situacao === 'removendo' ? 'disabled' : ''}>Remover</button>`}</td></tr>`).join('')}
       </tbody></table></div>` : '') + falhas.map(f => mensagem(`${f.olt}: ${f.erro}`, true)).join('');
-    $$('[data-remover]', area).forEach(b => b.onclick = async () => {
+    $$('[data-remover]', lista).forEach(b => b.onclick = async () => {
       const a = achadas[b.dataset.remover];
-      a.situacao = 'conferindo';
-      desenhar();
-      const previa = await api('remover', a.olt, a.posicao, item.serial, false);
-      Object.assign(a, previa.erro ? { situacao: previa.erro, erro: true, previa: null } : { situacao: '', erro: false, previa: previa.ok.linhas });
-      desenhar();
-    });
-    $$('[data-desistir]', area).forEach(b => b.onclick = () => { achadas[b.dataset.desistir].previa = null; desenhar(); });
-    $$('[data-confirmar]', area).forEach(b => b.onclick = async () => {
-      const a = achadas[b.dataset.confirmar];
-      Object.assign(a, { situacao: 'removendo', previa: null });
+      Object.assign(a, { situacao: 'removendo', erro: false });
       desenhar();
       const fim = await api('remover', a.olt, a.posicao, item.serial, true);
       Object.assign(a, fim.erro ? { situacao: fim.erro, erro: true } : { situacao: 'removida', erro: false });
       if (!fim.erro) AO_REMOVER.forEach(f => f(a.olt, a.posicao));
+      if (!area.isConnected) return;
       desenhar();
+      atualizarComandos();
     });
   };
   desenhar();
@@ -1034,6 +1079,7 @@ function desenharRelatorio() {
       </div>
     </div>
     <div id="relatorio-acao" class="secao"></div>
+    ${VER_COMANDOS}
     <div class="cartao rolagem"><table>
       <thead><tr><th class="selecao"></th>${repetidas ? coluna('serial', 'Serial') : ''}${coluna('posicao', 'Posição')}
         ${repetidas ? '' : coluna('serial', 'Serial')}${coluna('estado', 'Estado')}${coluna('queda', 'Última queda')}
@@ -1041,10 +1087,15 @@ function desenharRelatorio() {
       <tbody id="linhas-relatorio"></tbody></table></div>`;
   $('#filtro').oninput = () => { rel.filtro = $('#filtro').value; desenharLinhasDoRelatorio(); };
   $('#remover-marcadas').onclick = removerMarcadas;
+  const montar = comandosDeRemocao();
+  atualizarComandosDoRelatorio = ligarComandos($('[data-comandos]', destino), () => montar(proximasMarcadas()));
   desenharLinhasDoRelatorio();
 }
 
+let atualizarComandosDoRelatorio = () => {};
+
 function desenharLinhasDoRelatorio() {
+  if (!$('#linhas-relatorio')) return;
   const rel = estado.relatorio;
   const repetidas = rel.tipo === 'repetidas';
   const linhas = linhasDoRelatorio();
@@ -1073,7 +1124,8 @@ function desenharLinhasDoRelatorio() {
 function contarMarcadas() {
   const n = estado.relatorio.marcadas.size;
   $('#marcadas').textContent = `${n} ${n === 1 ? 'selecionada' : 'selecionadas'}; até ${LIMITE_DO_LOTE} por vez`;
-  $('#remover-marcadas').disabled = n === 0 || !!$('#relatorio-acao').innerHTML.trim();
+  $('#remover-marcadas').disabled = estado.relatorio.removendo || !proximasMarcadas().length;
+  if (!estado.relatorio.removendo) atualizarComandosDoRelatorio();
 }
 
 function proximasMarcadas() {
@@ -1087,32 +1139,22 @@ function proximasMarcadas() {
 
 async function removerMarcadas() {
   const rel = estado.relatorio;
-  const area = $('#relatorio-acao');
   const itens = proximasMarcadas();
-  $('#remover-marcadas').disabled = true;
-  area.innerHTML = progresso(`Conferindo ${quantasOnus(itens.length)}`);
-  const previa = await api('remover_lote', itens, false);
-  if (previa.erro) { area.innerHTML = mensagem(previa.erro, true); contarMarcadas(); return; }
-  const prontas = previa.ok.filter(i => !i.erro);
-  previa.ok.filter(i => i.erro).forEach(i => { rel.erros[i.posicao] = i.erro; rel.marcadas.delete(i.posicao); });
-  desenharLinhasDoRelatorio();
-  if (!prontas.length) { area.innerHTML = ''; return; }
-  area.innerHTML = `<pre class="comandos">${esc(prontas.map(i => `# ${i.posicao} ${i.serial}\n${i.linhas.join('\n')}`).join('\n\n'))}</pre>
-    <div class="barra"><button class="botao-destaque" id="remover-agora">Remover ${quantasOnus(prontas.length)} agora</button>
-    <button class="botao" id="desistir">Cancelar</button></div>`;
-  $('#desistir', area).onclick = () => { area.innerHTML = ''; contarMarcadas(); };
-  $('#remover-agora').onclick = async () => {
-    area.innerHTML = progresso('Removendo');
-    const fim = await api('remover_lote', prontas.map(({ olt, posicao, serial }) => ({ olt, posicao, serial })), true);
-    if (fim.erro) { area.innerHTML = mensagem(fim.erro, true); return; }
+  rel.removendo = true;
+  contarMarcadas();
+  $('#relatorio-acao').innerHTML = progresso(`Removendo ${quantasOnus(itens.length)}`);
+  const fim = await api('remover_lote', itens, true);
+  rel.removendo = false;
+  if (fim.ok) {
     fim.ok.forEach(i => {
       rel.marcadas.delete(i.posicao);
       if (i.erro) rel.erros[i.posicao] = i.erro; else rel.removidas.add(i.posicao);
     });
-    area.innerHTML = '';
     estado.esperando = null;
-    if (estado.telaAtual === 'relatorios') desenharLinhasDoRelatorio();
-  };
+  }
+  if (estado.relatorio !== rel || !$('#relatorio-acao')) return;
+  desenharLinhasDoRelatorio();
+  $('#relatorio-acao').innerHTML = fim.erro ? mensagem(fim.erro, true) : resultadoDaRemocao(fim.ok);
 }
 
 AO_REMOVER.push((nomeOlt, posicao) => {

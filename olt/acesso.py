@@ -1,7 +1,6 @@
 """Arquivo do provedor, senhas no cofre do Windows e abertura de sessão com a OLT."""
 
 import json
-import re
 import socket
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,9 +15,6 @@ from .sessao_ssh import ErroDeSessao, SenhaPrivilegiadaRecusada, SessaoOlt
 CAMINHO_PADRAO = Path.home() / 'OLT Manager' / 'provedor.json'
 CAMPOS_OBRIGATORIOS = ('nome', 'familia', 'ip', 'usuario')
 ERROS_DE_CONEXAO = (ErroDeSessao, ComandoRecusado, paramiko.SSHException, socket.error)
-SEGREDO_NA_SAIDA = re.compile(
-    r'\b(password|passwd|pwd|key|community|secret|cipher|senha)(\s+|=|:)("[^"]*"|\S+)', re.IGNORECASE
-)
 SERVICO_DO_COFRE = 'olt-command-manager'
 
 
@@ -35,10 +31,6 @@ class SenhaNaoGuardada(ErroDeSessao):
         rotulo = 'senha' if tipo == 'login' else 'senha do modo privilegiado'
         super().__init__(f'{rotulo} de {olt["nome"]} não está guardada')
         self.olt, self.tipo = olt['nome'], tipo
-
-
-def mascarar(texto):
-    return SEGREDO_NA_SAIDA.sub(r'\1\2***', texto)
 
 
 def carregar_provedor(caminho):

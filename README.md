@@ -1,6 +1,6 @@
 # OLT Command Manager
 
-Programa para o suporte de um provedor de fibra autorizar, consultar, reiniciar, atualizar e remover ONUs direto na OLT, sem decorar comandos. Roda no Windows, numa janela própria, e conecta na OLT por SSH a partir do computador do usuário. Os comandos aparecem antes de serem enviados.
+Programa para o suporte de um provedor de fibra autorizar, consultar, reiniciar, atualizar e remover ONUs direto na OLT, sem decorar comandos. Roda no Windows, numa janela própria, e conecta na OLT por SSH a partir do computador do usuário. Os comandos de cada ação podem ser vistos e copiados sem executar, em "Ver comandos".
 
 ## O que faz
 
@@ -22,7 +22,7 @@ Programa para o suporte de um provedor de fibra autorizar, consultar, reiniciar,
 - Antes de alterar, o serial é conferido na posição da ONU.
 - Toda linha enviada passa por uma lista do que cada ação pode mandar; o resto é recusado.
 - Pedido de confirmação de outro assunto encerra a sessão sem responder.
-- Senhas ficam no Gerenciador de Credenciais do Windows, nunca em arquivo, e só são guardadas depois que a OLT aceita.
+- Senhas de acesso às OLTs ficam no Gerenciador de Credenciais do Windows, nunca em arquivo, e só são guardadas depois que a OLT aceita.
 - Na primeira conexão o programa guarda a identidade da OLT e recusa a conexão se ela mudar depois.
 
 ## Arquivo do provedor

@@ -2,7 +2,8 @@
 passa toda linha pela trava e registra o que mudou.
 
 As ações que alteram recebem executar=False para só devolver as linhas que
-seriam enviadas; com executar=True enviam. O acompanhamento depois do envio
+seriam enviadas, sem conectar, salvo se parte delas só existe na OLT; com
+executar=True conferem e enviam. O acompanhamento depois do envio
 (ONU voltar, firmware terminar) é uma função à parte, que pode ser encerrada.
 As leituras longas recebem parar, consultado entre uma consulta e outra.
 """
@@ -18,7 +19,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import leituras
-from .acesso import (CAMINHO_PADRAO, ERROS_DE_CONEXAO, ErroDoProvedor, abrir_sessao, carregar_provedor, mascarar,
+from .acesso import (CAMINHO_PADRAO, ERROS_DE_CONEXAO, ErroDoProvedor, abrir_sessao, carregar_provedor,
                      senha_guardada)
 from .alteracoes import (PERGUNTA_DE_ATUALIZACAO, PERGUNTA_DE_REINICIO, PERGUNTA_DE_REMOCAO, classificar_roteiro,
                          consulta_de_arquivos_de_firmware, consulta_de_atualizacao,
@@ -134,7 +135,7 @@ class Servico:
         pasta = self.pasta / 'registro'
         pasta.mkdir(parents=True, exist_ok=True)
         with (pasta / f'{agora:%Y-%m}.txt').open('a', encoding='utf-8') as registro:
-            registro.write(f'\n===== {agora:{FORMATO_DO_REGISTRO}} | {olt["nome"]} | {acao}\n{mascarar(texto).rstrip()}\n')
+            registro.write(f'\n===== {agora:{FORMATO_DO_REGISTRO}} | {olt["nome"]} | {acao}\n{texto.rstrip()}\n')
 
     def _em_todas(self, funcao, parar=_nunca):
         """Roda funcao(olt) em todas as OLTs com ações e senha guardada, ao mesmo tempo.
@@ -273,7 +274,7 @@ class Servico:
                              firmware=leituras.campo(versao, 'Main Software Version'), sinal=sinal,
                              quedas=leituras.quedas_huawei(detalhes), macs=[],
                              nome=leituras.campo(detalhes, 'Description'))
-        dados['configuracao'] = mascarar('\n'.join(configuracao)).strip()
+        dados['configuracao'] = '\n'.join(configuracao).strip()
         dados['fora_desde'] = '' if dados['online'] else next((q['saiu'] for q in dados['quedas'] if q['saiu']), '')
         regra = self._regra_de_firmware(olt, dados['modelo'])
         dados['firmware_cadastrado'] = regra.get('versao', '') if regra else ''
@@ -463,7 +464,9 @@ class Servico:
         if str(vlan or '').strip():
             valores['vlan'] = int(vlan)
         passos = classificar_roteiro(roteiro_de_autorizacao(perfil, posicao, valores), familia, 'autorizar')
-        linhas = [mascarar(linha) for _, linha in passos]
+        linhas = [linha for _, linha in passos]
+        if not executar:
+            return {'linhas': linhas}
         with self._sessao(olt) as sessao:
             ocupada = ler_estado(familia, self._ler(sessao, consulta_de_estado(familia, posicao)))
             if ocupada['serial']:
@@ -471,8 +474,6 @@ class Servico:
             outras = posicoes_do_serial(familia, self._ler(sessao, consulta_por_serial(familia, serial_olt)))
             if outras:
                 raise ErroDaAcao(f'o serial {serial_em_texto(serial)} já está autorizado em {", ".join(outras)}')
-            if not executar:
-                return {'linhas': linhas}
             avisar('enviando as linhas do perfil')
             try:
                 sessao.executar_roteiro(passos, 'autorizar')
@@ -493,12 +494,12 @@ class Servico:
         posicao = separar_posicao(posicao_texto)
         posicao_texto = _posicao_texto(posicao)
         passos = classificar_roteiro(roteiro_de_reinicio(olt['familia'], posicao), olt['familia'], 'reiniciar')
+        if not executar:
+            return {'linhas': [l for _, l in passos]}
         with self._sessao(olt) as sessao:
             estado = self._conferir_onu(sessao, olt, posicao, serial)
             if not estado['online']:
                 raise ErroDaAcao('a ONU não está online')
-            if not executar:
-                return {'linhas': [l for _, l in passos]}
             sessao.executar_roteiro(passos, 'reiniciar', PERGUNTA_DE_REINICIO)
         self._registrar(olt, f'reiniciar {posicao_texto} {serial_em_texto(serial)}', '\n'.join(l for _, l in passos))
         resultado = {'linhas': [l for _, l in passos]}
@@ -511,14 +512,19 @@ class Servico:
         familia = olt['familia']
         posicao = separar_posicao(posicao_texto)
         posicao_texto = _posicao_texto(posicao)
+        servicos = consulta_de_servicos(familia, posicao)
+
+        def montar(indices=()):
+            return classificar_roteiro(roteiro_de_remocao(familia, posicao, indices), familia, 'remover')
+
+        if not executar and not servicos:
+            return {'linhas': [l for _, l in montar()]}
         with self._sessao(olt) as sessao:
             self._conferir_onu(sessao, olt, posicao, serial)
-            configuracao = '\n'.join(self._ler(sessao, linha) for linha in consultas_de_configuracao(familia, posicao))
-            servicos = consulta_de_servicos(familia, posicao)
-            indices = indices_de_servico(self._ler(sessao, servicos), posicao) if servicos else []
-            passos = classificar_roteiro(roteiro_de_remocao(familia, posicao, indices), familia, 'remover')
+            passos = montar(indices_de_servico(self._ler(sessao, servicos), posicao) if servicos else ())
             if not executar:
                 return {'linhas': [l for _, l in passos]}
+            configuracao = '\n'.join(self._ler(sessao, linha) for linha in consultas_de_configuracao(familia, posicao))
             self._registrar(olt, f'configuração antes de remover {posicao_texto} {serial_em_texto(serial)}', configuracao)
             try:
                 sessao.executar_roteiro(passos, 'remover', PERGUNTA_DE_REMOCAO)
@@ -537,7 +543,8 @@ class Servico:
             raise ErroDaAcao(f'no máximo {LIMITE_DO_LOTE} ONUs por vez')
         resultados = []
         for indice, item in enumerate(itens, 1):
-            avisar({'texto': f'{item["olt"]} {item["posicao"]}', 'atual': indice, 'total': len(itens)})
+            if executar:
+                avisar({'texto': f'{item["olt"]} {item["posicao"]}', 'atual': indice, 'total': len(itens)})
             try:
                 resultados.append({**item, **self.remover(item['olt'], item['posicao'], item['serial'], executar)})
             except (*ERROS_DE_CONEXAO, ErroDaAcao, ErroDoProvedor) as erro:

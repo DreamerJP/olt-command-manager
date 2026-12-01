@@ -257,6 +257,8 @@ pre.comandos {
   border: 1px solid var(--traco);
   font: 12px/18px "Cascadia Mono", Consolas, monospace;
   white-space: pre-wrap;
+  user-select: text;
+  cursor: text;
 }
 .mensagem { display: flex; gap: 8px; padding: 10px 12px; border: 1px solid var(--traco); border-radius: 4px; background: var(--cartao); }
 .mensagem.critico { color: var(--critico); }
@@ -293,7 +295,10 @@ pre.comandos {
   box-shadow: var(--sombra-painel);
 }
 .painel-topo { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 20px 24px; }
-.painel-corpo { flex: 1; overflow-y: auto; padding: 0 24px 32px; display: flex; flex-direction: column; gap: 20px; }
+.painel-corpo { flex: 1; overflow-y: auto; padding: 0 24px 32px; display: flex; flex-direction: column; gap: 20px; background: var(--solido); }
+.painel .rolagem, .painel pre.comandos { overflow: visible; max-height: none; }
+.painel th { position: static; }
+#outras-posicoes td.quebra { padding: 8px 12px; text-decoration: none; }
 
 details.configuracao summary { cursor: default; color: var(--texto-2); }
 details.configuracao pre { margin-top: 8px; }
