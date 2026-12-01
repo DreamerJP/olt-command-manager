@@ -7,6 +7,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -307,6 +308,30 @@ with tempfile.TemporaryDirectory() as tmp:
     conferir('alcance: OLTs simuladas respondem e a desligada não', alcance['C600'] and alcance['Huawei']
              and 'Fiberhome' not in alcance, str(alcance))
 
+    # ---------- sessão só de consulta ----------
+    antes = len(c600.executadas)
+    with s._consulta(s._olt('C600')) as sessao:
+        sessao.navegar('configure terminal')
+        erro = erro_de(sessao.alterar, 'no onu 5', 'remover')
+        roteiro = erro_de(sessao.executar_roteiro, [('alterar', 'no onu 5')], 'remover')
+    conferir('sessão só de consulta recusa alteração', isinstance(erro, ComandoRecusado) and isinstance(roteiro, ComandoRecusado)
+             and not any('no onu' in l for l in c600.executadas[antes:]), f'{erro!r} {roteiro!r}')
+    comum = sessao_ssh.SILENCIO_PARA_PROMPT
+    sessao_ssh.SILENCIO_PARA_PROMPT = 4
+    inicio = time.monotonic()
+    rapida = [s.ocupacao('C600')['pons'], s.onu('C300', '1/2/1:5')['serial'], s.ocupacao('Huawei')['pons']]
+    duracao = time.monotonic() - inicio
+    sessao_ssh.SILENCIO_PARA_PROMPT = comum
+    conferir('consulta termina no prompt exato, sem esperar o silêncio, com a mesma resposta', duracao < 12
+             and rapida == [s.ocupacao('C600')['pons'], 'ZTEGC0000005', s.ocupacao('Huawei')['pons']], f'{duracao:.1f} s {rapida}')
+    with s._sessao(s._olt('C600')) as sessao:
+        sessao_ssh.SILENCIO_PARA_PROMPT = 2
+        inicio = time.monotonic()
+        sessao.executar('show card')
+        duracao = time.monotonic() - inicio
+        sessao_ssh.SILENCIO_PARA_PROMPT = comum
+    conferir('sessão das ações mantém a espera pelo silêncio', duracao >= 2, f'{duracao:.1f} s')
+
     # ---------- reiniciar ----------
     antes = len(c300.executadas)
     previa = s.reiniciar('C300', '1/2/1:5', 'ZTEGC0000005')
@@ -454,7 +479,6 @@ with tempfile.TemporaryDirectory() as tmp:
     conferir('registro: 50 por página', s.registro()['paginas'] == max(1, -(-total // 50)) and pagina2['pagina'] == min(2, pagina2['paginas']))
 
     # ---------- acompanhamento pela janela: segue depois do envio e pode ser encerrado ----------
-    import time
     from interface.ponte import Ponte
     p = Ponte(pasta / 'provedor.json')
     r = p.reiniciar('C300', '1/2/1:5', 'ZTEGC0000005', True)

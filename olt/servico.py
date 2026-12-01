@@ -127,6 +127,9 @@ class Servico:
     def _sessao(self, olt, **senhas):
         return abrir_sessao(olt, self.hosts, **senhas)
 
+    def _consulta(self, olt):
+        return abrir_sessao(olt, self.hosts, so_consulta=True)
+
     @staticmethod
     def _ler(sessao, linha):
         return sessao.executar(linha)
@@ -210,7 +213,7 @@ class Servico:
     def esperando(self, parar=_nunca):
         """ONUs esperando autorização em todas as OLTs."""
         def ler(olt):
-            with self._sessao(olt) as sessao:
+            with self._consulta(olt) as sessao:
                 saida = self._ler(sessao, consulta_de_nao_autorizadas(olt['familia']))
             return [{'olt': olt['nome'], 'familia': olt['familia'], **item,
                      'serial': serial_em_texto(item['serial'])}
@@ -229,7 +232,7 @@ class Servico:
             familia = olt['familia']
             procurado = serial_em_hex(texto) if familia == 'huawei-ma5800' else texto
             copias = []
-            with self._sessao(olt) as sessao:
+            with self._consulta(olt) as sessao:
                 for posicao in posicoes_do_serial(familia, self._ler(sessao, consulta_por_serial(familia, procurado))):
                     detalhes = self._ler(sessao, consulta_de_estado(familia, separar_posicao(posicao)))
                     quedas = leituras.quedas_zte(detalhes) if familia.startswith('zte') else leituras.quedas_huawei(detalhes)
@@ -247,7 +250,7 @@ class Servico:
         posicao = separar_posicao(posicao_texto)
         posicao_texto = _posicao_texto(posicao)
         a, b, c, numero = posicao
-        with self._sessao(olt) as sessao:
+        with self._consulta(olt) as sessao:
             detalhes = self._ler(sessao, consulta_de_estado(familia, posicao))
             estado = ler_estado(familia, detalhes)
             if not estado['serial']:
@@ -298,7 +301,7 @@ class Servico:
             avisar({'texto': assunto, 'atual': next(etapas), 'total': total})
             return self._ler(sessao, linha)
 
-        with self._sessao(olt) as sessao:
+        with self._consulta(olt) as sessao:
             if familia.startswith('zte'):
                 interface = f'gpon_olt-{pon_texto}' if familia == 'zte-c600' else f'gpon-olt_{pon_texto}'
                 estados = leituras.estados_da_pon(
@@ -423,7 +426,7 @@ class Servico:
         familia = olt['familia']
         pon = _pon(pon_texto)
         pon_texto = '/'.join(map(str, pon))
-        with self._sessao(olt) as sessao:
+        with self._consulta(olt) as sessao:
             estados = self._ler(sessao, leituras.consulta_de_estados(familia, pon_texto))
             ocupados = leituras.numeros_ocupados(familia, estados)
             if familia == 'zte-c300':
@@ -621,7 +624,7 @@ class Servico:
         olt = self._olt(nome)
         familia = olt['familia']
         onus, ocupacao, parcial, lidas = [], [], None, 0
-        with self._sessao(olt) as sessao:
+        with self._consulta(olt) as sessao:
             placas = self._ler(sessao, leituras.consulta_de_placas(familia))
             if familia.startswith('zte'):
                 partes, rotulo, assunto, ler = leituras.pons_da_olt(familia, placas), 'PON', 'PONs', self._ler_pon_zte
@@ -673,7 +676,7 @@ class Servico:
             copia['ultima_queda'] = quedas.get(copia['posicao'], '')
         sem_online = [c for c in sem_online if c['posicao'] not in quedas]
         if sem_online and not parcial:
-            with self._sessao(olt) as sessao:
+            with self._consulta(olt) as sessao:
                 for indice, copia in enumerate(sem_online):
                     if parar():
                         parcial = {'assunto': 'últimas quedas', 'lidas': indice, 'total': len(sem_online)}

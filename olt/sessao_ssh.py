@@ -6,7 +6,7 @@ import time
 import paramiko
 
 from .alteracoes import conferir_alteracao
-from .familias import FAMILIAS, conferir_consulta, conferir_navegacao
+from .familias import FAMILIAS, ComandoRecusado, conferir_consulta, conferir_navegacao
 
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Za-z0-9]|\x1b[=>]')
 PAGINADOR = re.compile(
@@ -61,7 +61,11 @@ def _limpar(texto):
 
 
 class SessaoOlt:
-    def __init__(self, olt, senha, arquivo_hosts, pedir_senha_privilegiada):
+    def __init__(self, olt, senha, arquivo_hosts, pedir_senha_privilegiada, so_consulta=False):
+        """so_consulta: recusa alteração e reconhece o fim da resposta pelo prompt exato,
+        sem esperar o silêncio. As ações usam a sessão comum."""
+        self.so_consulta = so_consulta
+        self.prompt = None
         self.olt = olt
         self.familia = olt['familia']
         self.senha = senha
@@ -117,9 +121,16 @@ class SessaoOlt:
                 saida = self._ler(exigir_prompt=False, silencio=SILENCIO_NO_LOGIN, limite=30)
             if not saida.rstrip().endswith('#'):
                 raise SenhaPrivilegiadaRecusada('a OLT não entrou no modo privilegiado')
+        ultima = saida.rstrip().rsplit('\n', 1)[-1]
+        if self.so_consulta and re.fullmatch(r'\S{2,60}#', ultima):
+            self.prompt = ultima
+
+    def _respondeu(self, saida, eco):
+        return (eco is not None and self.prompt is not None and eco in saida
+                and saida.rsplit('\n', 1)[-1].rstrip(' ') == self.prompt)
 
     def _ler(self, exigir_prompt=True, silencio=None, limite=90, responder_enter=True,
-             confirmacao_aceita=None):
+             confirmacao_aceita=None, eco=None):
         # A OLT apaga o aviso de "mais" com retrocessos depois do espaço, então
         # o aviso fica no texto até ela apagar; cada aviso é respondido uma vez
         # só, contando quantos já chegaram no fluxo bruto.
@@ -162,6 +173,8 @@ class SessaoOlt:
                 raise ErroDeSessao('a OLT encerrou a sessão')
             agora = time.monotonic()
             saida = PAGINADOR.sub('', _limpar(bruto))
+            if self._respondeu(saida, eco):
+                return saida
             if agora - ultimo_dado >= silencio and (not exigir_prompt or PROMPT.search(saida[-200:])):
                 return saida
             if agora - inicio > limite:
@@ -170,6 +183,8 @@ class SessaoOlt:
 
     def alterar(self, linha, acao, confirmacao_aceita=None):
         """Envia uma linha de alteração, conferida pela trava da ação."""
+        if self.so_consulta:
+            raise ComandoRecusado('sessão só de consulta não envia alteração')
         conferir_alteracao(linha, self.familia, acao)
         self.canal.send(linha + '\n')
         # A Huawei pede um segundo Enter quando o comando aceita parâmetros
@@ -205,5 +220,8 @@ class SessaoOlt:
     def executar(self, linha, limite=90):
         """Envia uma consulta conferida e devolve a resposta inteira."""
         conferir_consulta(linha, self.familia)
+        # Sobra da resposta anterior: o prompt deixa de ser prova de fim nesta sessão.
+        if self.canal.recv_ready():
+            self.prompt = None
         self.canal.send(linha + '\n')
-        return self._ler(limite=limite)
+        return self._ler(limite=limite, eco=linha)

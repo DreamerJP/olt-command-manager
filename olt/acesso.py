@@ -77,7 +77,7 @@ def esquecer_senha(olt, tipo='login'):
 
 
 @contextmanager
-def abrir_sessao(olt, arquivo_hosts, senha=None, senha_privilegiada=None):
+def abrir_sessao(olt, arquivo_hosts, senha=None, senha_privilegiada=None, so_consulta=False):
     """Sessão com a senha informada ou a do cofre. Senha informada só vai ao
     cofre depois que a OLT aceita."""
     informada = senha is not None
@@ -94,7 +94,7 @@ def abrir_sessao(olt, arquivo_hosts, senha=None, senha_privilegiada=None):
         return valor
 
     try:
-        with SessaoOlt(olt, senha, arquivo_hosts, pedir_senha_privilegiada) as sessao:
+        with SessaoOlt(olt, senha, arquivo_hosts, pedir_senha_privilegiada, so_consulta) as sessao:
             if informada:
                 guardar_senha(olt, senha)
             if privilegiada and senha_privilegiada is not None:
