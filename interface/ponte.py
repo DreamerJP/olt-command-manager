@@ -16,6 +16,8 @@ from olt.familias import ComandoRecusado
 from olt.servico import Cancelado, ErroDaAcao, Servico
 from olt.sessao_ssh import ErroDeSessao
 
+from .visor import Visor
+
 ERROS_ESPERADOS = (ErroDoProvedor, ErroDaAcao, ComandoRecusado, ErroDeSessao, paramiko.SSHException, socket.error,
                    ValueError)
 DESTAQUE_PADRAO = '#005FB8'
@@ -35,6 +37,7 @@ class Ponte:
     def __init__(self, caminho=CAMINHO_PADRAO):
         self._servico = Servico(caminho)
         self._janela = None
+        self._visor = Visor()
         self._cancelar = threading.Event()
         self._acompanhamentos = {}
         self._numeros = itertools.count(1)
@@ -184,13 +187,20 @@ class Ponte:
     # ---------- relatórios e registro ----------
 
     def repetidas(self, olt):
-        return self._longa(self._servico.repetidas, olt)
+        return self._relatorio(self._servico.repetidas, olt)
 
     def paradas(self, olt, dias):
-        return self._longa(self._servico.paradas, olt, dias)
+        return self._relatorio(self._servico.paradas, olt, dias)
 
     def ocupacao(self, olt):
-        return self._longa(self._servico.ocupacao, olt)
+        return self._relatorio(self._servico.ocupacao, olt)
+
+    def _relatorio(self, funcao, olt, *args):
+        self._visor.iniciar(f'Conectando em {olt}')
+        return self._longa(funcao, olt, *args, observador=self._visor)
+
+    def tempo_real(self, desde):
+        return self._visor.ler(int(desde))
 
     def registro(self, de='', ate='', olt='', texto='', pagina=1):
         return self._chamar(self._servico.registro, de, ate, olt, texto, pagina)

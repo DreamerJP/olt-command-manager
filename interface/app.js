@@ -5,6 +5,7 @@ const POSICAO = /^(\d{1,2})[/-](\d{1,2})[/-](\d{1,2})[:-](\d{1,3})$/;
 const PON = /^\d{1,2}[/-]\d{1,2}[/-]\d{1,2}$/;
 const SERIAL = /^([A-Za-z0-9]{12}|[0-9A-Fa-f]{16})$/;
 const LIMITE_DO_LOTE = 10;
+const LINHAS_DO_VISOR = 2000;
 const ROTULOS_DE_CAMPO = { pppoe_usuario: 'Usuário PPPoE', pppoe_senha: 'Senha PPPoE', nome: 'Nome na OLT' };
 const NOMES_DE_ACAO = { reiniciar: 'Reinício', autorizar: 'Autorização', atualizar: 'Firmware' };
 const RELATORIOS = { repetidas: 'Seriais repetidos', paradas: 'Fora do ar', ocupacao: 'Ocupação das PONs' };
@@ -18,6 +19,7 @@ const estado = {
   lendoEsperando: false,
   busca: null,
   relatorio: null,
+  tempoReal: { aberto: false, lendo: false, desde: 0, linhas: [] },
   pon: null,
   ordem: {},
   registro: null,
@@ -993,6 +995,8 @@ TELAS.relatorios = function () {
         <button class="botao-destaque" id="gerar" ${olts.length ? '' : 'disabled'}>Gerar</button>
       </form>
       <div id="relatorio-estado"></div>
+      <details class="configuracao" id="tempo-real" ${estado.tempoReal.aberto ? 'open' : ''} ${estado.relatorio ? '' : 'hidden'}>
+        <summary>Ver em tempo real</summary><pre class="comandos"></pre></details>
       <section class="secao" id="relatorio"></section>
     </div>`;
   const form = $('#form-relatorio');
@@ -1003,9 +1007,43 @@ TELAS.relatorios = function () {
     evento.preventDefault();
     gerarRelatorio(form.tipo.value, form.olt.value, Number(form.dias.value) || 30);
   };
+  Object.assign(estado.tempoReal, { desde: 0, linhas: [] });
+  $('#tempo-real').ontoggle = () => {
+    estado.tempoReal.aberto = $('#tempo-real').open;
+    acompanharTempoReal();
+  };
   if (estado.relatorio?.lendo) desenharLendoRelatorio();
   else if (estado.relatorio?.dados) desenharRelatorio();
 };
+
+async function lerTempoReal() {
+  const caixa = $('#tempo-real pre');
+  const visor = estado.tempoReal;
+  const selecao = getSelection();
+  // Trocar o texto desfaria a seleção de quem está copiando.
+  if (!selecao.isCollapsed && caixa.contains(selecao.anchorNode)) return;
+  const r = await window.pywebview.api.tempo_real(visor.desde);
+  if (!caixa.isConnected || (!r.linhas.length && !r.reiniciar)) return;
+  const noFim = caixa.scrollHeight - caixa.scrollTop - caixa.clientHeight < 24;
+  visor.linhas = (r.reiniciar ? r.linhas : visor.linhas.concat(r.linhas)).slice(-LINHAS_DO_VISOR);
+  visor.desde = r.ate;
+  caixa.textContent = visor.linhas.join('\n');
+  if (noFim) caixa.scrollTop = caixa.scrollHeight;
+}
+
+async function acompanharTempoReal() {
+  const visor = estado.tempoReal;
+  if (visor.lendo) return;
+  visor.lendo = true;
+  let continua = true;
+  while (continua && $('#tempo-real')?.open) {
+    // A última leitura vem depois do fim do relatório, para não perder o final.
+    continua = !!estado.relatorio?.lendo;
+    await lerTempoReal();
+    if (continua) await new Promise(pronto => setTimeout(pronto, 500));
+  }
+  visor.lendo = false;
+}
 
 function desenharLendoRelatorio() {
   const destino = $('#relatorio-estado');
@@ -1014,6 +1052,8 @@ function desenharLendoRelatorio() {
   ligarCancelar(destino);
   $('#gerar').disabled = true;
   $('#relatorio').innerHTML = '';
+  $('#tempo-real').hidden = false;
+  acompanharTempoReal();
 }
 
 async function gerarRelatorio(tipo, nomeOlt, dias) {

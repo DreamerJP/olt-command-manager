@@ -127,8 +127,8 @@ class Servico:
     def _sessao(self, olt, **senhas):
         return abrir_sessao(olt, self.hosts, **senhas)
 
-    def _consulta(self, olt):
-        return abrir_sessao(olt, self.hosts, so_consulta=True)
+    def _consulta(self, olt, observador=None):
+        return abrir_sessao(olt, self.hosts, so_consulta=True, observador=observador)
 
     @staticmethod
     def _ler(sessao, linha):
@@ -616,7 +616,7 @@ class Servico:
                     for numero, ont in sorted(resumo.items())]))
         return pons
 
-    def varrer(self, nome, avisar=_nada, parar=_nunca, ler_pon=None):
+    def varrer(self, nome, avisar=_nada, parar=_nunca, ler_pon=None, observador=None):
         """ONUs das PONs da OLT: serial, posição e estado. Só leitura. A ZTE é lida PON
         por PON; a Huawei, placa por placa, já com a última queda. Cancelada, devolve o
         que foi lido e "parcial". ler_pon(sessao, onus, avisar) faz leituras extras na
@@ -624,7 +624,7 @@ class Servico:
         olt = self._olt(nome)
         familia = olt['familia']
         onus, ocupacao, parcial, lidas = [], [], None, 0
-        with self._consulta(olt) as sessao:
+        with self._consulta(olt, observador) as sessao:
             placas = self._ler(sessao, leituras.consulta_de_placas(familia))
             if familia.startswith('zte'):
                 partes, rotulo, assunto, ler = leituras.pons_da_olt(familia, placas), 'PON', 'PONs', self._ler_pon_zte
@@ -657,11 +657,11 @@ class Servico:
         quedas = leituras.quedas_zte(self._ler(sessao, consulta_de_estado(familia, separar_posicao(posicao))))
         return max((q['saiu'] for q in quedas if q['saiu']), default='')
 
-    def repetidas(self, nome, avisar=_nada, parar=_nunca):
+    def repetidas(self, nome, avisar=_nada, parar=_nunca, observador=None):
         """Seriais em mais de uma posição, com a cópia a manter e as que sobram marcadas.
         Sem todas as PONs lidas nada vem marcado: falta comparar com o resto da OLT."""
         olt = self._olt(nome)
-        varredura = self.varrer(nome, avisar, parar)
+        varredura = self.varrer(nome, avisar, parar, observador=observador)
         parcial = varredura['parcial']
         estados = {o['posicao']: o['estado'] for o in varredura['onus']}
         quedas = {o['posicao']: o['ultima_queda'] for o in varredura['onus'] if 'ultima_queda' in o}
@@ -676,7 +676,7 @@ class Servico:
             copia['ultima_queda'] = quedas.get(copia['posicao'], '')
         sem_online = [c for c in sem_online if c['posicao'] not in quedas]
         if sem_online and not parcial:
-            with self._consulta(olt) as sessao:
+            with self._consulta(olt, observador) as sessao:
                 for indice, copia in enumerate(sem_online):
                     if parar():
                         parcial = {'assunto': 'últimas quedas', 'lidas': indice, 'total': len(sem_online)}
@@ -685,7 +685,7 @@ class Servico:
                     copia['ultima_queda'] = self._ultima_queda(sessao, olt['familia'], copia['posicao'])
         return {'grupos': grupos, 'parcial': parcial}
 
-    def paradas(self, nome, dias, avisar=_nada, parar=_nunca):
+    def paradas(self, nome, dias, avisar=_nada, parar=_nunca, observador=None):
         """ONUs fora do ar há mais de N dias. A última queda é lida junto com a PON;
         ONU cuja queda não chegou a ser lida fica de fora."""
         familia = self._olt(nome)['familia']
@@ -706,13 +706,13 @@ class Servico:
                     resultado.append({**onu, 'ultima_queda': saiu})
             return True
 
-        parcial = self.varrer(nome, avisar, parar, ler_quedas)['parcial']
+        parcial = self.varrer(nome, avisar, parar, ler_quedas, observador)['parcial']
         if parcial and not parcial['lidas'] and not resultado:
             raise Cancelado
         return {'onus': resultado, 'parcial': parcial}
 
-    def ocupacao(self, nome, avisar=_nada, parar=_nunca):
-        varredura = self.varrer(nome, avisar, parar)
+    def ocupacao(self, nome, avisar=_nada, parar=_nunca, observador=None):
+        varredura = self.varrer(nome, avisar, parar, observador=observador)
         return {'pons': varredura['ocupacao'], 'parcial': varredura['parcial']}
 
     # ---------- registro ----------

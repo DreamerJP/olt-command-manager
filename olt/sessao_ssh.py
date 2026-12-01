@@ -60,11 +60,20 @@ def _limpar(texto):
     return _aplicar_retrocesso(texto).replace('\x07', '')
 
 
+def limpar_tela(linha):
+    """Linha como a OLT a deixa na tela: sem o aviso de "mais" e os espaços que o apagam."""
+    return re.sub(rf'({PAGINADOR.pattern})( *)', lambda m: ' ' * max(0, len(m.group(2)) - len(m.group(1))),
+                  _limpar(linha), flags=re.IGNORECASE)
+
+
 class SessaoOlt:
-    def __init__(self, olt, senha, arquivo_hosts, pedir_senha_privilegiada, so_consulta=False):
+    def __init__(self, olt, senha, arquivo_hosts, pedir_senha_privilegiada, so_consulta=False, observador=None):
         """so_consulta: recusa alteração e reconhece o fim da resposta pelo prompt exato,
-        sem esperar o silêncio. As ações usam a sessão comum."""
+        sem esperar o silêncio. As ações usam a sessão comum. observador recebe o que
+        passa pela sessão depois do login, com enviado(linha) e recebido(texto)."""
         self.so_consulta = so_consulta
+        self._observador_depois_do_login = observador
+        self.observador = None
         self.prompt = None
         self.olt = olt
         self.familia = olt['familia']
@@ -91,6 +100,7 @@ class SessaoOlt:
             ) from erro
         self.canal = self.cliente.invoke_shell(term='vt100', width=250, height=200)
         self._entrar()
+        self.observador = self._observador_depois_do_login
         return self
 
     def __exit__(self, *_):
@@ -144,7 +154,10 @@ class SessaoOlt:
         inicio = ultimo_dado = time.monotonic()
         while True:
             if self.canal.recv_ready():
-                bruto += ANSI.sub('', self.canal.recv(65535).decode('utf-8', 'replace'))
+                pedaco = ANSI.sub('', self.canal.recv(65535).decode('utf-8', 'replace'))
+                bruto += pedaco
+                if self.observador:
+                    self.observador.recebido(pedaco)
                 ultimo_dado = time.monotonic()
                 escolhas = list(ESCOLHA.finditer(bruto))
                 if len(escolhas) > confirmacoes_vistas:
@@ -223,5 +236,7 @@ class SessaoOlt:
         # Sobra da resposta anterior: o prompt deixa de ser prova de fim nesta sessão.
         if self.canal.recv_ready():
             self.prompt = None
+        if self.observador:
+            self.observador.enviado(linha)
         self.canal.send(linha + '\n')
         return self._ler(limite=limite, eco=linha)

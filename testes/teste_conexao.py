@@ -481,6 +481,34 @@ with tempfile.TemporaryDirectory() as tmp:
     # ---------- acompanhamento pela janela: segue depois do envio e pode ser encerrado ----------
     from interface.ponte import Ponte
     p = Ponte(pasta / 'provedor.json')
+
+    # ---------- tempo real nos relatórios ----------
+    conferir('tempo real vazio antes do primeiro relatório', p.tempo_real(0) == {'linhas': [], 'ate': 0, 'reiniciar': False})
+    p.ocupacao('Huawei')
+    visto = p.tempo_real(0)
+    linhas = visto['linhas']
+    conferir('tempo real: comandos uma vez, respostas e nada do login', linhas[0].endswith('Conectando em Huawei')
+             and sum('display board 0' == l[10:] for l in linhas) == 1 and any('H901GPUF' in l for l in linhas)
+             and any('4857544300A0B0C0' in l for l in linhas) and not any('MA5800-X15' in l or 'enable' in l for l in linhas), str(linhas))
+    conferir('tempo real: só as linhas novas', p.tempo_real(visto['ate']) == {'linhas': [], 'ate': visto['ate'], 'reiniciar': False})
+    p.ocupacao('C600')
+    novo = p.tempo_real(visto['ate'])
+    conferir('tempo real: relatório novo recomeça', novo['reiniciar'] and novo['linhas'][0].endswith('Conectando em C600')
+             and not any('H901GPUF' in l for l in novo['linhas']) and any(l.endswith('show card') for l in novo['linhas'])
+             and not any('e6' in l.split() or 'ZXAN' in l for l in novo['linhas']), str(novo['linhas'][:12]))
+    p._visor.enviado('show card')
+    p._visor.recebido('show ca')
+    p._visor.recebido('rd\r\nlinha 1\r\n--More--' + '\b' * 8 + ' ' * 8 + '\b' * 8 + 'linha 2\r\n  ---- More ( Press \'Q\' to break ) ----'
+                      + ' ' * 39 + '  linha 3\r\n' + ''.join(f'n{i}\r\n' for i in range(3000)) + 'ZXAN#')
+    fim = p.tempo_real(0)['linhas']
+    conferir('tempo real: guarda só as últimas 2.000 linhas', len(fim) == 2000 and fim[-1] == 'n2999')
+    p._visor.iniciar('x')
+    p._visor.enviado('show card')
+    p._visor.recebido('show card\r\nlinha 1\r\n--More--' + '\b' * 8 + ' ' * 8 + '\b' * 8 + 'linha 2\r\n---- More ----'
+                      + ' ' * 14 + '  linha 3\r\n\r\nZXAN#')
+    conferir('tempo real: aviso de mais página não aparece', p.tempo_real(0)['linhas'][3:] == ['linha 1', 'linha 2', '  linha 3'],
+             str(p.tempo_real(0)['linhas']))
+
     r = p.reiniciar('C300', '1/2/1:5', 'ZTEGC0000005', True)
     numero = r['ok']['acompanhamento']
     inicio = time.monotonic()
