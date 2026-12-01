@@ -1,0 +1,59 @@
+{
+  "olts": [
+    {
+      "nome": "OLT Centro",
+      "familia": "zte-c600",
+      "ip": "192.0.2.10",
+      "porta": 22,
+      "usuario": "operador"
+    },
+    {
+      "nome": "OLT Bairro",
+      "familia": "huawei-ma5800",
+      "ip": "192.0.2.20",
+      "porta": 22,
+      "usuario": "operador"
+    }
+  ],
+  "perfis": [
+    {
+      "nome": "Ponte C600",
+      "familia": "zte-c600",
+      "tipo_onu": "F601",
+      "linhas": [
+        "configure terminal",
+        "interface gpon_olt-{pon}",
+        "onu {numero} type {tipo} sn {serial}",
+        "exit",
+        "interface gpon_onu-{pon}:{numero}",
+        "name {nome}",
+        "sn-bind enable sn",
+        "tcont 1 profile INTERNET",
+        "gemport 1 name INTERNET tcont 1",
+        "exit",
+        "interface vport-{pon}.{numero}:1",
+        "service-port 1 user-vlan {vlan} vlan {vlan}",
+        "exit",
+        "pon-onu-mng gpon_onu-{pon}:{numero}",
+        "vlan port eth_0/1 mode tag vlan {vlan}",
+        "service 1 gemport 1 vlan {vlan}",
+        "exit"
+      ]
+    },
+    {
+      "nome": "Ponte Huawei",
+      "familia": "huawei-ma5800",
+      "linhas": [
+        "config",
+        "interface gpon {frame}/{placa}",
+        "ont add {porta} {numero} sn-auth {serial} omci ont-lineprofile-id {vlan} ont-srvprofile-id {vlan} desc {nome}",
+        "ont port native-vlan {porta} {numero} eth 1 vlan {vlan} priority 0",
+        "quit",
+        "service-port vlan {vlan} gpon {pon} ont {numero} gemport 1 multi-service user-vlan {vlan} tag-transform translate"
+      ]
+    }
+  ],
+  "firmwares": [
+    {"olt": "OLT Centro", "modelo": "F601V7.0", "arquivo": "F601P1N34.bin", "versao": "V7.0.10P1N34"}
+  ]
+}

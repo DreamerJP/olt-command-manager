@@ -1,1 +1,4 @@
-pyinstaller==6.22.3
+# 3.5.1 é a última versão com ssh-dss, que a ZTE C300 exige; a 5.1 também
+# já não tem ssh-rsa nem diffie-hellman-group1-sha1.
+paramiko==3.5.1
+keyring==25.7.0
