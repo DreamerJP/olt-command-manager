@@ -64,6 +64,37 @@ function normalizarPosicao(texto) {
   return a ? `${a}/${b}/${c}:${n}` : String(texto).trim();
 }
 
+// Serial e MAC vão para outros sistemas (IXC); o botão copia o texto exato mostrado.
+function copiavel(texto) {
+  return `${esc(texto)}<button type="button" class="copiar" data-copiar="${esc(texto)}">Copiar</button>`;
+}
+
+async function copiarTexto(texto) {
+  try {
+    await navigator.clipboard.writeText(texto);
+    return true;
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = texto;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const copiou = document.execCommand('copy');
+    area.remove();
+    return copiou;
+  }
+}
+
+document.addEventListener('click', async evento => {
+  const botao = evento.target.closest('[data-copiar]');
+  if (!botao) return;
+  evento.stopPropagation();
+  const copiou = await copiarTexto(botao.dataset.copiar);
+  botao.textContent = copiou ? 'Copiado' : 'Não copiou';
+  setTimeout(() => { botao.textContent = 'Copiar'; }, 1500);
+}, true);
+
 function quantasOnus(n) {
   return `${n} ${n === 1 ? 'ONU' : 'ONUs'}`;
 }
@@ -285,7 +316,7 @@ async function painelOnu(nomeOlt, posicao) {
   const d = r.ok;
   const s = d.sinal || {};
   const pon = d.posicao.split(':')[0];
-  painel.innerHTML = `${topoDoPainel(`<span class="mono">${esc(d.serial)}</span>`,
+  painel.innerHTML = `${topoDoPainel(`<span class="mono">${copiavel(d.serial)}</span>`,
     `${esc(d.olt)}, posição ${esc(d.posicao)}, <button class="link" data-pon>PON ${esc(pon)}</button>`)}
     <div class="painel-corpo">
       <dl class="fatos">
@@ -317,7 +348,7 @@ async function painelOnu(nomeOlt, posicao) {
         <td>${esc(q.saiu) || '<span class="fraco">no ar</span>'}</td><td>${esc(q.causa)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
       ${d.macs?.length ? `<section class="secao"><h3>MACs atrás da ONU</h3><div class="cartao"><table>
         <thead><tr><th>MAC</th><th>VLAN</th></tr></thead><tbody>${d.macs.map(m => `
-        <tr><td class="mono">${esc(m.mac)}</td><td>${esc(m.vlan)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
+        <tr><td class="mono">${copiavel(m.mac)}</td><td>${esc(m.vlan)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
       <details class="configuracao"><summary>Configuração gravada na OLT</summary><pre class="comandos">${esc(d.configuracao)}</pre></details>
     </div>`;
   $('[data-fechar]', painel).onclick = fecharPainel;
@@ -396,7 +427,7 @@ TELAS.pon = function () {
       .some(t => String(t).toLowerCase().includes(filtro)));
     $('#linhas-pon').innerHTML = linhas.map(o => `
       <tr><td><button class="link mono" data-abrir="${esc(o.posicao)}">${o.numero}</button></td>
-      <td class="mono">${esc(o.serial)}</td><td>${esc(o.modelo)}</td>
+      <td class="mono">${copiavel(o.serial)}</td><td>${esc(o.modelo)}</td>
       <td class="${o.online ? '' : 'critico'}">${esc(estadoLegivel(o.estado))}</td>
       <td>${sinalNaTabela(o.onu_rx, -8, -27)}</td>
       ${d.tem_olt_rx ? `<td>${sinalNaTabela(o.olt_rx, -8, -28)}</td>` : ''}
@@ -449,7 +480,7 @@ async function prepararAcao(acao, d) {
 
 async function painelAutorizar(item) {
   const legenda = `${esc(item.olt)}, PON ${esc(item.pon)}${item.modelo ? `, ${esc(item.modelo)}` : ''}`;
-  const painel = abrirPainel(`${topoDoPainel(`Autorizar <span class="mono">${esc(item.serial)}</span>`, legenda)}
+  const painel = abrirPainel(`${topoDoPainel(`Autorizar <span class="mono">${copiavel(item.serial)}</span>`, legenda)}
     <div class="painel-corpo">${progresso('Lendo a PON')}</div>`);
   const abertura = aberturaDoPainel;
   const r = await api('sugerir', item.olt, item.pon, item.modelo || '', item.serial);
@@ -670,7 +701,7 @@ function desenharBusca() {
   const { achadas, falhas } = r.ok;
   destino.innerHTML = (achadas.length ? `<div class="cartao"><table>
       <thead><tr><th>OLT</th><th>Posição</th><th>Serial</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
-      <tr><td>${esc(a.olt)}</td><td class="mono">${esc(a.posicao)}</td><td class="mono">${esc(a.serial)}</td>
+      <tr><td>${esc(a.olt)}</td><td class="mono">${esc(a.posicao)}</td><td class="mono">${copiavel(a.serial)}</td>
       <td class="acao"><button class="botao-sutil" data-i="${i}">Detalhes</button></td></tr>`).join('')}</tbody></table></div>`
     : mensagem(`${b.serial}: não autorizado nas OLTs lidas.`))
     + falhas.map(f => mensagem(`${f.olt}: ${f.erro}`, true)).join('');
@@ -708,7 +739,7 @@ function desenharEsperando() {
       <thead><tr><th>OLT</th><th>PON</th><th>Modelo</th><th>Serial</th><th class="acao"></th></tr></thead><tbody>${onus.map((o, i) => `
       <tr><td>${esc(o.olt)}</td><td class="mono">${esc(o.pon)}</td>
       <td>${o.modelo ? esc(o.modelo) : '<span class="fraco">não informado pela OLT</span>'}</td>
-      <td class="mono">${esc(o.serial)}</td><td class="acao"><button class="botao" data-i="${i}">Autorizar</button></td></tr>`).join('')}
+      <td class="mono">${copiavel(o.serial)}</td><td class="acao"><button class="botao" data-i="${i}">Autorizar</button></td></tr>`).join('')}
       </tbody></table></div>`
     : `<div class="vazio">${esc(aviso || (semSenha ? 'Nenhuma OLT com senha guardada.' : 'Nenhuma ONU esperando autorização.'))}</div>`)
     + falhas.map(f => `<div class="vazio critico">${esc(f.olt)}: ${esc(f.erro)}</div>`).join('');
@@ -830,9 +861,9 @@ function desenharLinhasDoRelatorio() {
     return `<tr class="${classes}">
       <td class="selecao"><input type="checkbox" data-posicao="${esc(l.posicao)}" ${rel.marcadas.has(l.posicao) ? 'checked' : ''} ${removida ? 'disabled' : ''}
         aria-label="Selecionar ${esc(l.posicao)}"></td>
-      ${repetidas ? `<td class="mono">${l.primeira ? esc(l.serial) : ''}</td>` : ''}
+      ${repetidas ? `<td class="mono">${l.primeira ? copiavel(l.serial) : ''}</td>` : ''}
       <td><button class="link mono" data-abrir="${esc(l.posicao)}">${esc(l.posicao)}</button></td>
-      ${repetidas ? '' : `<td class="mono">${esc(l.serial)}</td>`}
+      ${repetidas ? '' : `<td class="mono">${copiavel(l.serial)}</td>`}
       <td>${esc(estadoLegivel(l.estado))}</td><td>${queda}</td>
       ${repetidas ? `<td class="${l.situacao !== 'uma online' ? 'atencao' : ''}">${l.primeira ? esc(l.situacao) : ''}</td>` : ''}
       <td>${removida ? 'removida' : rel.erros[l.posicao] ? `<span class="critico">${esc(rel.erros[l.posicao])}</span>` : ''}</td></tr>`;
