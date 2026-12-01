@@ -1,4 +1,8 @@
-"""OLT falsa por SSH para testar o programa local sem tocar em OLT real."""
+"""OLT falsa por SSH para testar o programa sem tocar em OLT real.
+
+estilo 'zte' atende os comandos da C600 (gpon_olt-) e da C300 (gpon-olt_);
+'huawei' os da MA5800; 'fiberhome' só o login dentro da CLI.
+"""
 
 import re
 import socket
@@ -48,10 +52,7 @@ class _Servidor(paramiko.ServerInterface):
 
 
 class OltSimulada:
-    """estilo: 'zte', 'huawei' ou 'fiberhome'."""
-
-    def __init__(self, estilo, usuario='op', senha='s1', senha_enable='e1', chave='rsa', legado=False,
-                 pedir_confirmacao_em=None):
+    def __init__(self, estilo, usuario='op', senha='s1', senha_enable='e1', chave='rsa', legado=False):
         self.estilo = estilo
         self.usuario, self.senha, self.senha_enable = usuario, senha, senha_enable
         # Gerar chave leva segundos: a mesma é reaproveitada, menos quando o
@@ -63,16 +64,25 @@ class OltSimulada:
                 _CHAVES[chave] = paramiko.DSSKey.generate(1024) if chave == 'dss' else paramiko.RSAKey.generate(1024)
             self.chave = _CHAVES[chave]
         self.legado = legado
-        self.pedir_confirmacao_em = pedir_confirmacao_em
+        self.pedir_confirmacao_em = None
         self.pergunta_de_reinicio = None
-        self.onus = {'1/2/1:5': 'ZTEGC0000005'}
-        self.uncfg = []
         self.falhar_em = None
-        self.respostas = []
-        self.reiniciada_em = 0
         self.offline = False
+        self.reiniciada_em = 0
+        # posição -> {'serial', 'vlan', 'nome'}; Huawei guarda o serial em hexadecimal
+        if estilo == 'huawei':
+            self.onus = {'0/1/8:69': {'serial': '4857544300A0B0C0', 'vlan': 4010, 'nome': 'cliente2'}}
+            self.servicos = {4410: ('0/1/8:69', 4010), 4411: ('0/1/8:69', 4030), 4412: ('0/1/8:7', 4010)}
+            self.uncfg = [('0/2/3', '5A5958458C8D8E8F', 'PX3321-T1')]
+        else:
+            self.onus = {'1/2/1:5': {'serial': 'ZTEGC0000005', 'vlan': 201, 'nome': 'cliente1'},
+                         '1/2/1:1': {'serial': 'ZTEGC0000001', 'vlan': 201, 'nome': 'cliente3'},
+                         '1/2/2:3': {'serial': 'ZTEGC0000001', 'vlan': 202, 'nome': 'antiga', 'fora': True}}
+            self.servicos = {}
+            self.uncfg = [('1/2/1', 'FHTT0000A009', 'AN5506-01-A')]
+        self.firmware = {'fabricante': 'ZTEG', 'modelo': 'F601V7.0', 'versao': 'V7.0.10P1N24'}
+        self.respostas = []
         self.executadas = []      # linhas que a OLT recebeu com Enter
-        self.ajudas = []          # linhas em que a OLT recebeu "?"
         self.algoritmos = None
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -111,6 +121,9 @@ class OltSimulada:
             canal.close()
             t.close()
 
+    def fora_do_ar(self):
+        return self.offline or time.monotonic() - self.reiniciada_em < 1.5
+
     def fechar(self):
         self.sock.close()
 
@@ -119,16 +132,14 @@ class _Shell:
     def __init__(self, olt, canal):
         self.olt, self.canal = olt, canal
         self.privilegiado = False
-        self.pasta = ''
-        self.ctx_pon = ''
+        self.contexto = ''     # PON (ZTE: 1/2/1; Huawei: 0/1), ONU (1/2/1:5) ou vport (1/2/1:5)
 
     def prompt(self):
         if self.olt.estilo == 'zte':
             return 'ZXAN#' if self.privilegiado else 'ZXAN>'
         if self.olt.estilo == 'huawei':
             return 'MA5800-X15#' if self.privilegiado else 'MA5800-X15>'
-        base = 'Admin' if self.privilegiado else 'User'
-        return f'{base}\\{self.pasta}#' if self.pasta else (base + ('#' if self.privilegiado else '>'))
+        return 'Admin#' if self.privilegiado else 'User>'
 
     def escrever(self, texto):
         self.canal.send(texto.replace('\n', '\r\n'))
@@ -147,19 +158,7 @@ class _Shell:
                 self.escrever('\n')
                 return linha
             if c in '\b\x7f':
-                if linha:
-                    linha = linha[:-1]
-                    if eco:
-                        self.canal.send('\b \b')
-                else:
-                    self.canal.send('\x07')
-                continue
-            if c == '?' and eco:
-                self.olt.ajudas.append(linha)
-                if linha.startswith('ont'):
-                    self.escrever(f'?\n  ontid  ONT ID\n{{ <cr>|ontid<U><0,255> }}:')
-                    continue
-                self.escrever(f'?\n  pon    PON information\n  gpon   GPON information\n  version  Version\n{self.prompt()}{linha}')
+                linha = linha[:-1]
                 continue
             linha += c
             if eco:
@@ -192,109 +191,329 @@ class _Shell:
         while True:
             linha = self.ler_linha().strip()
             self.olt.executadas.append(linha)
-            self.executar(linha)
+            if linha:
+                if self.olt.estilo == 'huawei':
+                    self.huawei(linha)
+                else:
+                    self.zte(linha)
             self.escrever(self.prompt())
 
-    def executar(self, linha):
-        if not linha:
-            return
+    def fase(self, onu):
+        return 'OffLine' if onu.get('fora') or self.olt.fora_do_ar() else 'working'
+
+    def confirmar(self, pergunta):
+        self.escrever(pergunta)
+        resposta = self.ler_linha()
+        self.olt.respostas.append(resposta)
+        return resposta in ('y', 'yes')
+
+    def comum(self, linha):
+        """Login no modo privilegiado, falha forçada e confirmação inesperada."""
         if linha == 'enable':
             if self.olt.estilo == 'huawei':
                 self.privilegiado = True
-                return
+                return True
             self.escrever('Password: ')
             if self.ler_linha(eco=False) == self.olt.senha_enable:
                 self.privilegiado = True
             else:
                 self.escrever('% Bad password\n')
-            return
-        if linha == self.olt.pedir_confirmacao_em:
-            self.escrever('This operation will take a long time. Continue? (y/n)[n]:')
-            resposta = self.ler_tecla()
-            self.olt.executadas.append(f'RESPOSTA:{resposta}')
-            return
-        if linha == 'reboot' or re.fullmatch(r'ont reset \d+ \d+', linha):
-            pergunta = self.olt.pergunta_de_reinicio or (
-                'Confirm to reboot the ONU? [yes/no]:' if self.olt.estilo == 'zte' else 'Are you sure to reset the ONT(s)? (y/n)[n]:')
-            self.escrever(pergunta)
-            resposta = self.ler_linha()
-            self.olt.respostas.append(resposta)
-            if resposta in ('yes', 'y') and not self.olt.pergunta_de_reinicio:
-                self.olt.reiniciada_em = time.monotonic()
-            return
+            return True
+        if self.olt.pedir_confirmacao_em and linha.startswith(self.olt.pedir_confirmacao_em):
+            self.confirmar('This operation will erase data. Continue? (y/n)[n]:')
+            return True
         if self.olt.falhar_em and linha.startswith(self.olt.falhar_em):
             self.escrever('%Error 20205: The profile does not exist\n')
+            return True
+        return False
+
+    # ---------- ZTE (C600 e C300) ----------
+
+    def zte(self, linha):
+        olt = self.olt
+        if self.comum(linha):
             return
-        achado = re.fullmatch(r'interface gpon[_-]olt[-_](\S+)', linha)
+        if '99' in linha and linha.startswith(('interface', 'pon-onu-mng')):
+            self.escrever('%Error 20203: Invalid input\n')
+            return
+        achado = re.fullmatch(r'interface gpon(?:_olt-|-olt_)(\S+)', linha)
         if achado:
-            if '99' in linha:
-                self.escrever('%Error 20203: Invalid input\n')
-                return
-            self.ctx_pon = achado.group(1)
+            self.contexto = achado.group(1)
+            return
+        achado = re.fullmatch(r'(?:interface gpon(?:_onu-|-onu_)|pon-onu-mng gpon(?:_onu-|-onu_))(\S+)', linha)
+        if achado:
+            self.contexto = achado.group(1)
+            return
+        achado = re.fullmatch(r'interface vport-(\d+/\d+/\d+)\.(\d+):1', linha)
+        if achado:
+            self.contexto = f'{achado.group(1)}:{achado.group(2)}'
+            return
+        if linha in ('configure terminal', 'exit'):
+            return
+        if linha == 'reboot':
+            pergunta = olt.pergunta_de_reinicio or 'Confirm to reboot the ONU? [yes/no]:'
+            if self.confirmar(pergunta) and not olt.pergunta_de_reinicio:
+                olt.reiniciada_em = time.monotonic()
             return
         achado = re.fullmatch(r'no onu (\d+)', linha)
         if achado:
-            serial = self.olt.onus.pop(f'{self.ctx_pon}:{achado.group(1)}', None)
-            if serial:
-                self.olt.uncfg.append(serial)
+            onu = olt.onus.pop(f'{self.contexto}:{achado.group(1)}', None)
+            if onu:
+                olt.uncfg.append((self.contexto, onu['serial'], 'F601'))
             return
         achado = re.fullmatch(r'onu (\d+) type \S+ sn (\S+)', linha)
         if achado:
-            self.olt.onus[f'{self.ctx_pon}:{achado.group(1)}'] = achado.group(2)
-            if achado.group(2) in self.olt.uncfg:
-                self.olt.uncfg.remove(achado.group(2))
+            olt.onus[f'{self.contexto}:{achado.group(1)}'] = {'serial': achado.group(2), 'vlan': None, 'nome': ''}
+            olt.uncfg = [u for u in olt.uncfg if u[1] != achado.group(2)]
             return
-        if re.match(r'(name|sn-bind|tcont|gemport|service-port|vlan port|service \d|exit$)', linha):
+        achado = re.fullmatch(r'name (\S+)', linha)
+        if achado and self.contexto in olt.onus:
+            olt.onus[self.contexto]['nome'] = achado.group(1)
+            return
+        achado = re.fullmatch(r'service-port 1 (?:vport 1 )?user-vlan (\d+) vlan \d+', linha)
+        if achado and self.contexto in olt.onus:
+            olt.onus[self.contexto]['vlan'] = int(achado.group(1))
+            return
+        if re.match(r'(sn-bind|tcont|gemport|vlan port|service \S+ gemport|wan-ip|security-m)', linha):
+            return
+        achado = re.fullmatch(r'remote-unit update-and-reboot \S+ gpon_olt-\S+ \d+|cpe update-and-reboot \S+ gpon-olt_\S+ \d+', linha)
+        if achado:
+            if self.confirmar('The ONU will update and reboot. Continue? [yes/no]:'):
+                olt.firmware['versao'] = 'V7.0.10P1N34'
+                olt.reiniciada_em = time.monotonic()
+            return
+        self.zte_consulta(linha)
+
+    def zte_consulta(self, linha):
+        olt = self.olt
+        if linha == 'show pon onu uncfg':
+            self.paginar(['OltIndex            Model                SN                 PW\n' + '-' * 60 + '\n'
+                          + ''.join(f'gpon_olt-1/3/{i}      F601                 ZTEGB{i:07d}       N/A\n' for i in range(1, 30)),
+                          ''.join(f'gpon_olt-{p}      {m}          {s}       N/A\n' for p, s, m in olt.uncfg)])
+            return
+        if linha == 'show gpon onu uncfg':
+            self.escrever('OnuIndex                 Sn                  State\n'
+                          + ''.join(f'gpon-onu_{p}:{i}       {s}        unknown\n' for i, (p, s, _) in enumerate(olt.uncfg, 1)))
             return
         achado = re.fullmatch(r'show gpon onu by sn (\S+)', linha)
         if achado:
-            chaves = [k for k, s in self.olt.onus.items() if s == achado.group(1)]
+            chaves = [k for k, o in olt.onus.items() if o['serial'] == achado.group(1)]
             self.escrever(f'SearchResult\n-----\ngpon_onu-{chaves[0]}\n' if chaves else '%Code 32310: No related information to show.\n')
             return
-        if linha.startswith('show running-config-interface'):
-            self.escrever(f'interface {linha.split()[-1]}\n  tcont 1 profile INTERNET\n')
-            return
-        if linha.startswith('show gpon onu detail-info') and self.olt.estilo == 'zte':
-            chave = re.search(r'(\d+/\d+/\d+:\d+)', linha).group(1)
-            if chave not in self.olt.onus:
+        achado = re.fullmatch(r'show gpon onu detail-info gpon(?:_onu-|-onu_)(\S+)', linha)
+        if achado:
+            onu = olt.onus.get(achado.group(1))
+            if not onu:
                 self.escrever('%Error 20201: The ONU does not exist.\n')
                 return
-            fora = (time.monotonic() - self.olt.reiniciada_em < 8) or self.olt.offline
-            self.escrever(f'  Type:                 F601\n  Phase state:          {"OffLine" if fora else "working"}\n'
-                          f'  Serial number:        {self.olt.onus[chave]}\n')
+            historico = ('  1   2026-09-01 10:00:00   2026-10-01 08:00:00   LOS\n' if onu.get('fora') else
+                         '  1   2026-11-30 10:00:00   2026-11-30 12:00:00   DyingGasp\n'
+                         '  2   2026-11-30 12:05:00   0000-00-00 00:00:00\n')
+            self.escrever(f'  Type:                 F601\n  Phase state:          {self.fase(onu)}\n'
+                          f'  Serial number:        {onu["serial"]}\n  ONU Distance:         1234m\n'
+                          '  Authpass Time          OfflineTime             Cause\n' + historico)
             return
-        if linha.startswith('display ont info 0 1 8 '):
-            fora = (time.monotonic() - self.olt.reiniciada_em < 8) or self.olt.offline
-            if False:
-                pass
+        achado = re.fullmatch(r'show gpon onu state gpon(?:_olt-|-olt_)(\S+)', linha)
+        if achado:
+            self.escrever('OnuIndex   Admin State  OMCC State  Phase State  Channel\n'
+                          + ''.join(f'{k}   enable   enable   {self.fase(o)}   1(GPON)\n'
+                                    for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == achado.group(1)))
+            return
+        if linha == 'show card':
+            self.escrever('Shelf Slot CfgType CardName     Port HardVer Status\n'
+                          '---------------------------------------------------\n'
+                          '1     2    GFGH    GFGH         2    V1.0.0  INSERVICE\n'
+                          '1     11   SFUQ                 4            OFFLINE\n')
+            return
+        achado = re.fullmatch(r'show gpon onu baseinfo gpon(?:_olt-|-olt_)(\S+)', linha)
+        if achado:
+            self.escrever(''.join(f'gpon_onu-{k}    F601        sn      SN:{o["serial"]}         ready\n'
+                                  for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == achado.group(1)))
+            return
+        achado = re.fullmatch(r'show service-port interface (?:vport-(\S+)\.(\d+):1|gpon-olt_(\S+))', linha)
+        if achado:
+            if achado.group(3):
+                onus = [o for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == achado.group(3)]
             else:
-                self.escrever(f'  Run state               : {"offline" if fora else "online"}\n'
-                              f'  SN                      : 4857544300A0B0C0 (HWTC-00A0B0C0)\n')
+                onus = [olt.onus[f'{achado.group(1)}:{achado.group(2)}']] if f'{achado.group(1)}:{achado.group(2)}' in olt.onus else []
+            self.escrever('ServicePortID  VportName   UserVlan  BeginVid  EndVid  Status\n'
+                          + ''.join(f'1   vport   {o["vlan"]}   {o["vlan"]}   {o["vlan"]}   Active\n' for o in onus if o['vlan']))
             return
-        if linha in ('configure terminal', 'config') or linha.startswith(('interface gpon', 'interface vport', 'pon-onu-mng ')):
-            if '99' in linha:
-                self.escrever('%Error 20203: Invalid input\n')
+        if linha.startswith(('show running-config-interface', 'show running-config interface', 'show onu running config')):
+            self.escrever(f'interface {linha.split()[-1]}\n  tcont 1 profile INTERNET\n  wan-ip 1 mode pppoe username fulano password segredo123\n')
             return
-        if linha.startswith('cd '):
-            destino = linha[3:]
-            self.pasta = '' if destino == '..' else destino
+        if re.fullmatch(r'show (remote-unit|cpe) information gpon\S+ \d+', linha):
+            f = olt.firmware
+            self.escrever(f'RuVendorName : {f["fabricante"]}\nRuType       : {f["modelo"]}\nRegion 1\nVertag : {f["versao"]}\nActivated : Yes\n')
             return
-        if linha in ('show pon onu uncfg', 'show gpon onu uncfg'):
-            self.paginar(['OnuIndex   Sn   State\n' + ''.join(f'gpon-onu_1/2/1:{i}  ZTEGC{i:07d}  unknown\n' for i in range(1, 30)),
-                          ''.join(f'gpon-onu_1/3/1:{i}  FHTT{i:08d}  unknown\n' for i in range(1, 10))
-                          + ''.join(f'gpon_olt-1/2/1   {s}   unknown\n' for s in self.olt.uncfg)])
+        if re.fullmatch(r'show (remote-unit|cpe) update-status gpon\S+ \d+', linha):
+            self.escrever('Status   : Success\nProgress : 100%\n')
             return
-        if linha == 'display ont autofind all':
-            self.escrever('{ <cr>|ontid<U><0,255> }:')
-            self.ler_tecla()
-            self.escrever('\n')
-            self.paginar([' Number : 1\n F/S/P : 0/1/0\n Ont SN : 48575443ABCD1234 (HWTC-ABCD1234)\n Ont EquipmentID : EG8145V5\n',
-                          ' Number : 2\n F/S/P : 0/2/3\n Ont SN : 5A5958458C8D8E8F (ZYXE-8C8D8E8F)\n Ont EquipmentID : PX3321-T1\n'])
+        if linha in ('dir /datadisk0/LR0/onuver/', 'dir onuver'):
+            self.escrever('  1  -rw-  1048576  F601P1N34.bin\n')
+            return
+        if linha.startswith('show pon power attenuation'):
+            self.escrever('           OLT                  ONU              Attenuation\n'
+                          ' up      Rx :-21.5(dbm)      Tx:2.1(dbm)        23.6(dB)\n'
+                          ' down    Tx :5.6(dbm)        Rx:-19.8(dbm)      25.4(dB)\n')
+            return
+        if linha.startswith(('show mac interface vport-', 'show mac gpon onu')):
+            self.escrever('Mac address      Vlan   Type      Port\n0012.3456.789a   201    Dynamic   vport\n')
+            return
+        achado = re.fullmatch(r'show pon power (onu-rx|olt-rx) (gpon_olt-|gpon-olt_)(\S+)', linha)
+        if achado and not (achado.group(1) == 'olt-rx' and achado.group(2) == 'gpon-olt_'):
+            prefixo = 'gpon_onu-' if achado.group(2) == 'gpon_olt-' else 'gpon-onu_'
+            self.escrever('Onu                  Rx power\n------------------------------------\n' + ''.join(
+                f'{prefixo}{k}     {"N/A" if self.fase(o) != "working" else ("-21.500(dbm)" if achado.group(1) == "onu-rx" else "-29.100(dbm)")}\n'
+                for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == achado.group(3)))
+            return
+        achado = re.fullmatch(r'show interface (gpon_olt-|gpon-olt_)(\S+)', linha)
+        if achado:
+            self.escrever(f' {achado.group(1)}{achado.group(2)} is activate,line protocol is up.\n   Input rate :  3272321 Bps\n')
+            return
+        if re.fullmatch(r'show (optical-module-info gpon_olt-|interface optical-module-info gpon-olt_)\S+', linha):
+            self.escrever('Optical Module State       : online\nLaser-Rate     : 25   (100Mb/s)      TxPower        : 5.433(dbm)\n')
+            return
+        if linha == 'show alarm current':
+            self.escrever('An alarm 722456-(35124) ID 1 level 2 occurred at 23:39:37 11-30-2026 sent by ZXAN PFU-1/2/0\n'
+                          '%GPON%   GPON alarm link olt dgi (rack 1 shelf 1 slot 2 port 2 onu 3)\n'
+                          'An alarm 722468-(35136) ID 2 level 2 occurred at 22:07:55 11-29-2026 sent by ZXAN PFU-1/4/0\n'
+                          '%PON%   XPON alarm Olt Rx Power Low (rack 1 shelf 1 slot 4 port 13 onu 54)\n')
+            return
+        if linha == 'show alarm pool':
+            self.escrever('Alarm records:\n\nAlarm ID    : 17\nAlarm Level : major\nAlarm Time  : 09:17:50 11/24/2026 UTC\n'
+                          'AlarmDesInfo: GPON alarm olt los: shelf 1 slot 2 olt 1 onu 0 level 0 Probable Ca\nuse: fiber cut\n\n'
+                          'Alarm ID    : 18\nAlarm Time  : 10:00:00 11/25/2026 UTC\n'
+                          'AlarmDesInfo: GPON alarm link olt losi: shelf 1 slot 3 olt 1 onu 4 level 1\n')
             return
         if linha == 'show onu-type gpon':
             self.escrever('ONU type: ZTE-F660  wan-ip 1 mode pppoe username fulano password segredo123\n')
             return
-        if linha == 'show version':
-            self.escrever('AN5516-06 RP1000 version\n')
-            return
         self.escrever('%Error 20203: Invalid input\n')
+
+    # ---------- Huawei ----------
+
+    def huawei(self, linha):
+        olt = self.olt
+        if self.comum(linha):
+            return
+        if linha == 'config' or linha == 'quit':
+            self.contexto = ''
+            return
+        achado = re.fullmatch(r'interface gpon (\d+/\d+)', linha)
+        if achado:
+            self.contexto = achado.group(1)
+            return
+        achado = re.fullmatch(r'ont reset (\d+) (\d+)', linha)
+        if achado:
+            pergunta = olt.pergunta_de_reinicio or 'Are you sure to reset the ONT(s)? (y/n)[n]:'
+            if self.confirmar(pergunta) and not olt.pergunta_de_reinicio:
+                olt.reiniciada_em = time.monotonic()
+            return
+        achado = re.fullmatch(r'ont delete (\d+) (\d+)', linha)
+        if achado:
+            chave = f'{self.contexto}/{achado.group(1)}:{achado.group(2)}'
+            if any(p == chave for p, _ in olt.servicos.values()):
+                self.escrever('  Failure: This configured object has some service virtual ports\n')
+                return
+            onu = olt.onus.pop(chave, None)
+            self.escrever('  Number of ONTs that can be deleted: 1, success: 1\n' if onu else '  Failure: The ONT does not exist\n')
+            return
+        achado = re.fullmatch(r'undo service-port (\d+)', linha)
+        if achado:
+            olt.servicos.pop(int(achado.group(1)), None)
+            return
+        achado = re.fullmatch(r'ont add (\d+) (\d+) sn-auth (\S+) omci ont-lineprofile-id (\d+) ont-srvprofile-id \d+ desc "?([^"]*)"?', linha)
+        if achado:
+            olt.onus[f'{self.contexto}/{achado.group(1)}:{achado.group(2)}'] = {
+                'serial': achado.group(3), 'vlan': int(achado.group(4)), 'nome': achado.group(5)}
+            olt.uncfg = [u for u in olt.uncfg if u[1] != achado.group(3)]
+            self.escrever('  Number of ONTs that can be added: 1, success: 1\n')
+            return
+        achado = re.fullmatch(r'service-port vlan (\d+) gpon (\S+) ont (\d+) gemport .*', linha)
+        if achado:
+            olt.servicos[max(olt.servicos, default=4409) + 1] = (f'{achado.group(2)}:{achado.group(3)}', int(achado.group(1)))
+            return
+        if re.match(r'ont (port native-vlan|ipconfig|internet-config|wan-config) ', linha):
+            return
+        self.huawei_consulta(linha)
+
+    def huawei_consulta(self, linha):
+        olt = self.olt
+        if linha == 'display ont autofind all':
+            self.escrever('{ <cr>|ontid<U><0,255> }:')
+            self.ler_tecla()
+            self.escrever('\n')
+            blocos = [f'   Number              : {i}\n   F/S/P               : {p}\n   Ont SN              : {s} (x)\n'
+                      f'   Ont EquipmentID     : {m}\n   ------------------------------------------------\n'
+                      for i, (p, s, m) in enumerate(olt.uncfg, 1)]
+            self.paginar([' Number : 0\n F/S/P : 0/1/0\n Ont SN : 48575443ABCD1234 (HWTC-ABCD1234)\n Ont EquipmentID : EG8145V5\n'
+                          '   ------------------------------------------------\n', ''.join(blocos)])
+            return
+        achado = re.fullmatch(r'display ont info (\d+) (\d+) (\d+) (\d+)', linha)
+        if achado:
+            a, b, c, n = achado.groups()
+            onu = olt.onus.get(f'{a}/{b}/{c}:{n}')
+            if not onu:
+                self.escrever('  Failure: The ONT does not exist\n')
+                return
+            self.escrever(f'  F/S/P                   : {a}/{b}/{c}\n  ONT-ID                  : {n}\n'
+                          f'  Run state               : {"offline" if olt.fora_do_ar() else "online"}\n'
+                          f'  SN                      : {onu["serial"]} (x)\n  Description             : {onu["nome"]}\n'
+                          '  ONT distance(m)         : 2345\n  Last down cause         : dying-gasp\n'
+                          '  Last up time            : 2026-11-30 12:05:00+08:00\n  Last down time          : 2026-11-30 12:00:00+08:00\n')
+            return
+        achado = re.fullmatch(r'display ont info by-sn (\S+)', linha)
+        if achado:
+            chaves = [k for k, o in olt.onus.items() if o['serial'] == achado.group(1)]
+            if chaves:
+                fsp, n = chaves[0].split(':')
+                self.escrever(f'  F/S/P                   : {fsp}\n  ONT-ID                  : {n}\n')
+            else:
+                self.escrever('  Failure: The required ONT does not exist\n')
+            return
+        achado = re.fullmatch(r'display ont info summary (\S+)', linha)
+        if achado:
+            da_porta = [(int(k.split(':')[1]), o) for k, o in olt.onus.items() if k.split(':')[0] == achado.group(1)]
+            estado = 'offline' if olt.fora_do_ar() else 'online'
+            self.escrever('  ONT  Run     Last                Last                Last\n  ID   State   UpTime  DownTime  DownCause\n'
+                          + ''.join(f'  {n}    {estado}  2026-11-30 12:05:00 2026-11-30 12:00:00 dying-gasp\n' for n, _ in da_porta)
+                          + '  ONT        SN        Type          Distance Rx/Tx power  Description\n'
+                          + ''.join(f'  {n}  {o["serial"]} EG8041X7-10  2131  -18.41/2.04  {o["nome"]}\n' for n, o in da_porta))
+            return
+        if linha == 'display alarm active all' and not self.contexto:
+            self.escrever('  ALARM 462085 FAULT MINOR 0x2e11a00b SERVICE QUALITY 2026-12-01 09:28:57+08:00\n'
+                          '  ALARM NAME  : The dying-gasp of GPON ONTi (DGi) is generated\n'
+                          '  PARAMETERS  : FrameID: 0, SlotID: 1, PortID: 8, ONT ID: 69, Equipment ID: PX3321-T1\n  --- END\n')
+            return
+        achado = re.fullmatch(r'display ont optical-info (\d+) all', linha)
+        if achado and self.contexto:
+            self.escrever('  ONT  Rx power    Tx power    OLT Rx ONT  Temperature\n'
+                          + ''.join(f'   {k.split(":")[1]}  -19.32      2.29        -24.56      66\n' for k in olt.onus
+                                    if k.split(':')[0] == f'{self.contexto}/{achado.group(1)}'))
+            return
+        if re.fullmatch(r'display port state \d+', linha) and self.contexto:
+            self.escrever('  Port state                   Online\n  Last down cause              LOS\n'
+                          '  Last down time               2026-11-09 14:51:23+08:00\n  TX power(dBm)                5.60\n')
+            return
+        achado = re.fullmatch(r'display service-port port (\S+?)(?: ont (\d+))?', linha)
+        if achado:
+            linhas = ['   INDEX VLAN VLAN     PORT F/ S/ P VPI  VCI   FLOW  FLOW       RX   TX   STATE']
+            for indice, (posicao, vlan) in sorted(olt.servicos.items()):
+                fsp, n = posicao.split(':')
+                if fsp == achado.group(1) and (achado.group(2) is None or n == achado.group(2)):
+                    a, b, c = fsp.split('/')
+                    linhas.append(f'    {indice} {vlan} common   gpon {a}/{b} /{c}  {n}   1     vlan  {vlan}       -    -    up')
+            self.escrever('\n'.join(linhas) + '\n')
+            return
+        if linha.startswith('display current-configuration ont'):
+            self.escrever(' ont ipconfig 8 69 pppoe user-account username fulano password segredo123\n')
+            return
+        if re.fullmatch(r'display ont version \d+ \d+ \d+ \d+', linha):
+            self.escrever('  Vendor-ID               : HWTC\n  Equipment-ID            : EG8041X7-10\n  Main Software Version   : V5R020C10S115\n')
+            return
+        if re.fullmatch(r'display ont optical-info \d+ \d+', linha) and self.contexto:
+            self.escrever('  Rx optical power(dBm)                  : -20.15\n  Tx optical power(dBm)                  : 2.31\n'
+                          '  OLT Rx ONT optical power(dBm)          : -22.40\n')
+            return
+        self.escrever('  % Unknown command, the error locates at \'^\'\n')

@@ -19,6 +19,7 @@
     {
       "nome": "Ponte C600",
       "familia": "zte-c600",
+      "ligacao": "ponte",
       "tipo_onu": "F601",
       "linhas": [
         "configure terminal",
@@ -43,6 +44,7 @@
     {
       "nome": "Ponte Huawei",
       "familia": "huawei-ma5800",
+      "ligacao": "ponte",
       "linhas": [
         "config",
         "interface gpon {frame}/{placa}",
@@ -52,6 +54,12 @@
         "service-port vlan {vlan} gpon {pon} ont {numero} gemport 1 multi-service user-vlan {vlan} tag-transform translate"
       ]
     }
+  ],
+  "regras": [
+    {"olt": "OLT Centro", "modelo": "F670L", "perfis": ["Ponte C600"]},
+    {"olt": "OLT Centro", "fabricante": "FHTT", "perfis": ["Ponte C600"]},
+    {"olt": "OLT Centro", "modelo": "*", "perfis": ["Ponte C600"]},
+    {"olt": "OLT Bairro", "modelo": "*", "perfis": ["Ponte Huawei"]}
   ],
   "firmwares": [
     {"olt": "OLT Centro", "modelo": "F601V7.0", "arquivo": "F601P1N34.bin", "versao": "V7.0.10P1N34"}

@@ -1,14 +1,21 @@
 # OLT Command Manager
 
-Programa para o suporte de um provedor de fibra autorizar, consultar, reiniciar, atualizar e remover ONUs direto na OLT, sem decorar comandos. Conecta na OLT por SSH a partir do computador do usuário.
+Programa para o suporte de um provedor de fibra autorizar, consultar, reiniciar, atualizar e remover ONUs direto na OLT, sem decorar comandos. Roda no Windows, numa janela própria, e conecta na OLT por SSH a partir do computador do usuário. Os comandos aparecem antes de serem enviados.
 
-Em desenvolvimento: a interface ainda não existe. Hoje o programa roda por linha de comando, com as ações já testadas em OLTs reais.
+## O que faz
+
+- **Início**: busca uma ONU pelo serial em todas as OLTs ou abre uma posição, e lista as ONUs esperando autorização em todas as OLTs, com o modelo real quando a OLT informa.
+- **Autorizar**: sugere o tipo de ligação pelo modelo e pela OLT, o primeiro número livre da PON e a VLAN mais usada nela. Se o serial já estiver gravado em outra posição, mostra esses registros antigos para remover; na mesma OLT, a autorização espera a remoção.
+- **ONU**: estado, aparelho, firmware, sinal, distância, quedas, MACs atrás dela e a configuração gravada; reiniciar, atualizar firmware e remover. Depois de reiniciar, autorizar ou atualizar, a volta da ONU é acompanhada em segundo plano, na lateral.
+- **Relatórios** (OLTs ZTE): seriais autorizados em mais de uma posição, com as cópias fora do ar já marcadas quando há uma cópia online; ONUs fora do ar há mais de N dias; ocupação das PONs. As ONUs marcadas saem até 10 por vez.
+- **Remoção em lote**: até 10 ONUs, cada uma conferida pelo serial.
+- **Registro**: o que este computador alterou, com a configuração anterior de cada ONU removida, busca por período, OLT e serial. Um arquivo por mês em `%USERPROFILE%\OLT Manager\registro`, sem limpeza automática.
 
 ## OLTs suportadas
 
 - ZTE C600 / C610 / C650
 - ZTE C300 / C320
-- Huawei MA5800 / MA5600T
+- Huawei MA5800 / MA5600T (sem firmware e sem relatórios)
 
 ## Segurança
 
@@ -16,39 +23,38 @@ Em desenvolvimento: a interface ainda não existe. Hoje o programa roda por linh
 - Antes de alterar, o serial é conferido na posição da ONU.
 - Toda linha enviada passa por uma lista do que cada ação pode mandar; o resto é recusado.
 - Pedido de confirmação de outro assunto encerra a sessão sem responder.
-- Senhas ficam no Gerenciador de Credenciais do Windows, nunca em arquivo.
+- Senhas ficam no Gerenciador de Credenciais do Windows, nunca em arquivo, e só são guardadas depois que a OLT aceita.
 - Na primeira conexão o programa guarda a identidade da OLT e recusa a conexão se ela mudar depois.
-- Tudo o que altera fica registrado, com a configuração anterior da ONU.
 
 ## Arquivo do provedor
 
-Os dados de cada provedor (OLTs, perfis de autorização e firmwares) ficam num arquivo no computador do usuário, fora do repositório: por padrão `%USERPROFILE%\OLT Manager\provedor.json`. O modelo está em `provedor.exemplo.json`.
+Os dados de cada provedor ficam num arquivo no computador do usuário, fora do repositório: `%USERPROFILE%\OLT Manager\provedor.json`. O modelo está em `provedor.exemplo.json`.
 
-Nas linhas dos perfis, os campos entre chaves são preenchidos na hora: `{pon}`, `{numero}`, `{serial}`, `{tipo}`, `{nome}`, `{vlan}`, `{frame}`, `{placa}`, `{porta}`, `{pppoe_usuario}` e `{pppoe_senha}`.
+| Parte | O que guarda |
+|---|---|
+| `olts` | nome, família (`zte-c600`, `zte-c300`, `huawei-ma5800`), IP, porta e usuário |
+| `perfis` | linhas de autorização por família, com o tipo de ligação mostrado na tela (`ligacao`) |
+| `regras` | por OLT, os perfis de cada aparelho, o mais usado primeiro: pelo modelo (`modelo`, trecho do modelo informado pela OLT) ou pelo fabricante (`fabricante`, as 4 letras do serial); `"modelo": "*"` vale para o resto |
+| `firmwares` | por OLT e modelo, o arquivo que está na OLT e a versão que ele instala |
 
-## Rodar
+Nas linhas dos perfis, os campos entre chaves são preenchidos na hora: `{pon}`, `{numero}`, `{serial}`, `{tipo}`, `{vlan}`, `{frame}`, `{placa}` e `{porta}` pelo programa; qualquer outro (`{nome}`, `{pppoe_usuario}`, `{pppoe_senha}`) vira um campo na tela de autorizar.
+
+## Rodar e empacotar
 
 Python 3.13, no Windows:
 
 ```
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
-.venv\Scripts\python programa\guardar_senhas.py
+.venv\Scripts\python abrir.py
 ```
 
-`guardar_senhas.py` pede a senha de cada OLT uma vez, confere entrando nela e guarda no cofre do Windows. Depois disso:
+Executável único, em `dist\OLT Manager.exe`:
 
-| Arquivo | Faz |
-|---|---|
-| `consultar.py` | uma consulta avulsa, ou a ajuda da OLT para um comando |
-| `reiniciar.py` | reinicia uma ONU e acompanha a volta |
-| `remover.py` | remove uma ONU, guardando antes a configuração dela |
-| `autorizar.py` | autoriza uma ONU com um perfil do arquivo do provedor |
-| `atualizar.py` | atualiza o firmware de uma ONU com o arquivo do modelo dela |
-| `onus_repetidas.py` | acha seriais autorizados em mais de uma posição |
-| `coletar.py` | lê o básico de cada OLT e grava um relatório |
-
-As ações que alteram só mostram o que seria feito; mandam de verdade com `--executar`.
+```
+.venv\Scripts\pip install pyinstaller==6.22.3
+.venv\Scripts\pyinstaller --noconfirm --windowed --onefile --name "OLT Manager" --icon interface\icone.ico --add-data "interface;interface" abrir.py
+```
 
 ## Testes
 
@@ -57,7 +63,7 @@ As ações que alteram só mostram o que seria feito; mandam de verdade com `--e
 .venv\Scripts\python testes\teste_conexao.py
 ```
 
-O rápido confere a trava e a leitura das respostas em menos de um segundo. O de conexão roda o programa contra OLTs simuladas, sem tocar em OLT real, em cerca de um minuto e meio.
+O rápido confere a trava, as regras e a leitura das respostas em menos de um segundo. O de conexão chama o programa do mesmo jeito que a janela, contra OLTs simuladas, sem tocar em OLT real, em cerca de um minuto.
 
 ## Histórico
 

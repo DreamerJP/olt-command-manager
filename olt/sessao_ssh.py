@@ -1,13 +1,12 @@
-"""Sessão interativa por SSH com uma OLT, só para os passos de leitura."""
+"""Sessão interativa por SSH com uma OLT; toda linha enviada passa por uma trava."""
 
 import re
 import time
 
 import paramiko
 
-from alteracoes import conferir_alteracao
-from leitura_por_familia import (FAMILIAS, conferir_ajuda_sem_enter, conferir_linha, conferir_navegacao,
-                                 linha_do_passo)
+from .alteracoes import conferir_alteracao
+from .familias import FAMILIAS, conferir_consulta, conferir_navegacao
 
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Za-z0-9]|\x1b[=>]')
 PAGINADOR = re.compile(
@@ -23,7 +22,6 @@ PROMPT = re.compile(r'(?:^|\n)[^\n]{1,80}[#>]\s?$')
 ERRO_DA_OLT = re.compile(r'%|\berror\b|unknown command|unrecognized|invalid input|failure', re.IGNORECASE)
 
 SILENCIO_PARA_PROMPT = 0.6
-SILENCIO_DEPOIS_DA_AJUDA = 1.5
 SILENCIO_NO_LOGIN = 1.5
 
 
@@ -71,7 +69,6 @@ class SessaoOlt:
         self.pedir_senha_privilegiada = pedir_senha_privilegiada
         self.cliente = None
         self.canal = None
-        self.encerrada = False
 
     def __enter__(self):
         self.cliente = paramiko.SSHClient()
@@ -113,7 +110,6 @@ class SessaoOlt:
 
         privilegiado = FAMILIAS[self.familia].get('privilegiado')
         if privilegiado and saida.rstrip().endswith('>'):
-            conferir_linha(privilegiado, self.familia)
             self.canal.send(privilegiado + '\n')
             saida = self._ler(exigir_prompt=False, silencio=SILENCIO_NO_LOGIN, limite=30)
             if PEDE_SENHA.search(saida.rstrip('\n')[-80:]):
@@ -158,7 +154,7 @@ class SessaoOlt:
                     self.canal.send(' ')
                 elif perguntas > perguntas_respondidas:
                     if not responder_enter:
-                        raise ErroDeSessao('a OLT pediu Enter durante a ajuda; sessão encerrada sem responder')
+                        raise ErroDeSessao('a OLT pediu Enter ao mudar de contexto; sessão encerrada sem responder')
                     perguntas_respondidas = perguntas
                     self.canal.send('\n')
                 continue
@@ -174,8 +170,6 @@ class SessaoOlt:
 
     def alterar(self, linha, acao, confirmacao_aceita=None):
         """Envia uma linha de alteração, conferida pela trava da ação."""
-        if self.encerrada:
-            raise ErroDeSessao('sessão já usada para ajuda de alteração; nada mais é enviado nela')
         conferir_alteracao(linha, self.familia, acao)
         self.canal.send(linha + '\n')
         # A Huawei pede um segundo Enter quando o comando aceita parâmetros
@@ -201,8 +195,6 @@ class SessaoOlt:
     def navegar(self, linha):
         """Entra num contexto da CLI (modo de configuração, PON, ONU). Erro da OLT
         encerra tudo, para nunca seguir num contexto diferente do pedido."""
-        if self.encerrada:
-            raise ErroDeSessao('sessão já usada para ajuda de alteração; nada mais é enviado nela')
         conferir_navegacao(linha, self.familia)
         self.canal.send(linha + '\n')
         saida = self._ler(responder_enter=False)
@@ -210,30 +202,8 @@ class SessaoOlt:
             raise ErroDeSessao(f'a OLT recusou "{linha}": {saida.strip()[-200:]}')
         return saida
 
-    def ajuda_sem_enter(self, prefixo):
-        """Ajuda de um comando de alteração: digita o prefixo e "?", lê a lista
-        e encerra a sessão. Nenhum Enter é enviado depois do prefixo, então a
-        linha nunca é executada; ao fechar a conexão a OLT descarta o que ficou
-        digitado."""
-        conferir_ajuda_sem_enter(prefixo)
-        self.encerrada = True
-        self.canal.send(f'{prefixo} ?')
-        saida = self._ler(exigir_prompt=False, silencio=SILENCIO_DEPOIS_DA_AJUDA, responder_enter=False)
-        self.cliente.close()
-        return saida
-
-    def executar(self, tipo, texto, conferir=conferir_linha):
-        if self.encerrada:
-            raise ErroDeSessao('sessão já usada para ajuda de alteração; nada mais é enviado nela')
-        linha = linha_do_passo(tipo, texto)
-        conferir(linha, self.familia)
-        if tipo == 'ajuda':
-            # A ajuda devolve o prefixo já digitado na linha; ele é apagado
-            # antes do Enter para a linha seguinte começar limpa.
-            self.canal.send(linha)
-            saida = self._ler(exigir_prompt=False, silencio=SILENCIO_DEPOIS_DA_AJUDA)
-            self.canal.send('\b' * (len(texto) + 2) + '\n')
-            self._ler()
-            return saida
+    def executar(self, linha):
+        """Envia uma consulta conferida e devolve a resposta inteira."""
+        conferir_consulta(linha, self.familia)
         self.canal.send(linha + '\n')
         return self._ler()

@@ -2,9 +2,9 @@ __pycache__/
 .venv/
 build/
 dist/
+*.spec
 
 # Dados do provedor e o que o programa grava ficam fora do repositório.
 provedor.json
 hosts-conhecidos
-coleta-*.txt
 registro-alteracoes.txt

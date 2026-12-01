@@ -1,0 +1,1097 @@
+'use strict';
+
+// 1/2/3:10 e também 1-2-3-10, como outros sistemas mostram a posição.
+const POSICAO = /^(\d{1,2})[/-](\d{1,2})[/-](\d{1,2})[:-](\d{1,3})$/;
+const PON = /^\d{1,2}[/-]\d{1,2}[/-]\d{1,2}$/;
+const SERIAL = /^([A-Za-z0-9]{12}|[0-9A-Fa-f]{16})$/;
+const LIMITE_DO_LOTE = 10;
+const ROTULOS_DE_CAMPO = { nome: 'Nome na OLT', pppoe_usuario: 'Usuário PPPoE', pppoe_senha: 'Senha PPPoE' };
+const NOMES_DE_ACAO = { reiniciar: 'Reinício', autorizar: 'Autorização', atualizar: 'Firmware' };
+const RELATORIOS = { repetidas: 'Seriais repetidos', paradas: 'Fora do ar', ocupacao: 'Ocupação das PONs' };
+
+const estado = {
+  olts: [],
+  alcance: {},
+  telaAtual: 'inicio',
+  esperando: null,
+  lidoEm: null,
+  lendoEsperando: false,
+  busca: null,
+  relatorio: null,
+  pon: null,
+  lote: [],
+  registro: null,
+  acompanhamentos: [],
+};
+
+const tela = document.getElementById('tela');
+
+// ---------- utilidades ----------
+
+function esc(texto) {
+  return String(texto ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function $(seletor, raiz = document) { return raiz.querySelector(seletor); }
+function $$(seletor, raiz = document) { return [...raiz.querySelectorAll(seletor)]; }
+
+function numero(valor, casas = 2) {
+  return Math.abs(valor).toLocaleString('pt-BR', { minimumFractionDigits: 0, maximumFractionDigits: casas });
+}
+
+function dbm(valor) {
+  const casas = Math.abs(valor).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${valor < 0 ? '−' : '+'}${casas} dBm`;
+}
+
+function hora(data) {
+  return data.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+}
+
+function diaIso(data) {
+  return `${data.getFullYear()}-${String(data.getMonth() + 1).padStart(2, '0')}-${String(data.getDate()).padStart(2, '0')}`;
+}
+
+function estadoLegivel(fase) {
+  const texto = String(fase || '');
+  if (texto.toLowerCase() === 'working') return 'online';
+  if (texto.toLowerCase() === 'offline') return 'offline';
+  return texto;
+}
+
+function normalizarPosicao(texto) {
+  const [, a, b, c, n] = String(texto).trim().match(POSICAO) || [];
+  return a ? `${a}/${b}/${c}:${n}` : String(texto).trim();
+}
+
+function quantasOnus(n) {
+  return `${n} ${n === 1 ? 'ONU' : 'ONUs'}`;
+}
+
+function mensagem(texto, critico = false) {
+  return `<div class="mensagem${critico ? ' critico' : ''}">${esc(texto)}</div>`;
+}
+
+function progresso(texto, cancelar = false) {
+  return `<div class="progresso" data-progresso>
+    <div class="trilho indeterminado"><span></span></div>
+    <span class="texto">${esc(texto)}</span>
+    ${cancelar ? '<button type="button" class="botao" data-cancelar>Cancelar</button>' : ''}
+  </div>`;
+}
+
+function ligarCancelar(raiz) {
+  $$('[data-cancelar]', raiz).forEach(b => b.onclick = () => {
+    b.disabled = true;
+    b.textContent = 'Cancelando';
+    window.pywebview.api.cancelar();
+  });
+}
+
+// Chamado pelo Python durante leituras longas: texto, ou {texto, atual, total}.
+window.mostrarProgresso = function (dado) {
+  const caixa = document.querySelector('[data-progresso]');
+  if (!caixa) return;
+  const texto = typeof dado === 'string' ? dado : `${dado.texto}, ${dado.atual} de ${dado.total}`;
+  $('.texto', caixa).textContent = texto;
+  if (typeof dado === 'object' && dado.total) {
+    const trilho = $('.trilho', caixa);
+    trilho.classList.remove('indeterminado');
+    $('span', trilho).style.width = `${Math.round(dado.atual / dado.total * 100)}%`;
+  }
+};
+
+// ---------- chamadas ao programa ----------
+
+async function api(metodo, ...args) {
+  for (let tentativa = 0; tentativa < 2; tentativa++) {
+    const resposta = await window.pywebview.api[metodo](...args);
+    if (!resposta || !resposta.senha) return resposta;
+    const guardou = await pedirSenha(resposta.senha.olt, resposta.senha.tipo);
+    if (!guardou) return { erro: resposta.erro };
+  }
+  return { erro: 'senha não guardada' };
+}
+
+function pedirSenha(nomeOlt, tipo) {
+  const dialogo = $('#pedir-senha');
+  const form = $('#form-senha');
+  form.reset();
+  $('#senha-titulo').textContent = nomeOlt;
+  $('#senha-texto').textContent = tipo === 'privilegiado' ? 'Senha do modo privilegiado não guardada.' : 'Senha não guardada.';
+  $('#senha-erro').hidden = true;
+  dialogo.showModal();
+  return new Promise(resolver => {
+    const fechar = guardou => {
+      form.onsubmit = null;
+      dialogo.close();
+      resolver(guardou);
+    };
+    $('#senha-cancelar').onclick = () => fechar(false);
+    dialogo.oncancel = () => fechar(false);
+    form.onsubmit = async evento => {
+      evento.preventDefault();
+      const botao = $('#senha-guardar');
+      botao.disabled = true;
+      const dados = new FormData(form);
+      const r = await window.pywebview.api.guardar_senha(nomeOlt, dados.get('senha'), dados.get('privilegiada') || null);
+      botao.disabled = false;
+      if (r.erro) {
+        $('#senha-erro').textContent = r.senha?.tipo === 'privilegiado' ? 'A OLT pediu a senha do modo privilegiado.' : r.erro;
+        $('#senha-erro').hidden = false;
+        return;
+      }
+      await carregarOlts();
+      fechar(true);
+    };
+  });
+}
+
+// ---------- lateral: navegação, OLTs e acompanhamentos ----------
+
+const TELAS = {};
+
+function mostrar(nome, ...args) {
+  estado.telaAtual = nome;
+  $$('.lateral [data-tela], #lista-olts [data-olt]').forEach(b => b.removeAttribute('aria-current'));
+  const atual = nome === 'olt' ? $(`#lista-olts [data-olt="${CSS.escape(args[0])}"]`) : $(`.lateral [data-tela="${nome}"]`);
+  if (atual) atual.setAttribute('aria-current', 'page');
+  tela.scrollTop = 0;
+  TELAS[nome](...args);
+}
+
+$$('.lateral [data-tela]').forEach(b => b.addEventListener('click', () => mostrar(b.dataset.tela)));
+
+async function carregarOlts() {
+  const r = await window.pywebview.api.inicio();
+  if (r.destaque) document.documentElement.style.setProperty('--destaque', r.destaque);
+  estado.olts = r.erro ? [] : r.ok;
+  desenharOlts();
+  return r;
+}
+
+function situacaoDaOlt(o, classe = 'legenda') {
+  if (!o.tem_acoes) return `<span class="${classe} fraco">modelo ainda não suportado</span>`;
+  if (!(o.nome in estado.alcance)) return '';
+  return estado.alcance[o.nome] ? `<span class="${classe}">online</span>` : `<span class="${classe} critico">sem resposta</span>`;
+}
+
+function desenharOlts() {
+  const atual = estado.telaAtual === 'olt' ? $('#lista-olts [aria-current]')?.dataset.olt : null;
+  $('#lista-olts').innerHTML = estado.olts.map(o => `
+    <button class="item-lateral" data-olt="${esc(o.nome)}" ${o.nome === atual ? 'aria-current="page"' : ''}>
+      <span>${esc(o.nome)}</span>${situacaoDaOlt(o)}</button>`).join('');
+  $$('#lista-olts [data-olt]').forEach(b => b.addEventListener('click', () => mostrar('olt', b.dataset.olt)));
+}
+
+async function atualizarAlcance() {
+  const r = await window.pywebview.api.alcance();
+  if (r.ok) {
+    estado.alcance = r.ok;
+    desenharOlts();
+    const situacao = $('#situacao-olt');
+    if (estado.telaAtual === 'olt' && situacao) {
+      situacao.innerHTML = situacaoDaOlt(estado.olts.find(o => o.nome === situacao.dataset.olt), '');
+    }
+  }
+}
+
+async function atualizarAcompanhamentos() {
+  const r = await window.pywebview.api.acompanhamentos();
+  // Lido a cada 2 s: só redesenha quando algo mudou, para não sumir com o cursor sobre um botão.
+  const lista = r.ok || [];
+  if (JSON.stringify(lista) === JSON.stringify(estado.acompanhamentos)) return;
+  estado.acompanhamentos = lista;
+  $('#grupo-acompanhamentos').hidden = !estado.acompanhamentos.length;
+  $('#lista-acompanhamentos').innerHTML = estado.acompanhamentos.map(a => `
+    <div class="item-lateral" data-acompanhamento="${a.id}">
+      <span>${esc(NOMES_DE_ACAO[a.acao] || a.acao)} ${esc(a.posicao)}</span>
+      <span class="legenda${['falhou', 'erro'].includes(a.fim) ? ' critico' : ''}">${esc(a.olt)}: ${esc(a.situacao)}</span>
+      <div class="acompanhamento-acoes">
+        <button class="link legenda" data-detalhe>Detalhes</button>
+        ${a.fim ? '<button class="link legenda" data-dispensar>Dispensar</button>' : '<button class="link legenda" data-encerrar>Encerrar acompanhamento</button>'}
+      </div>
+    </div>`).join('');
+  $$('[data-acompanhamento]').forEach(item => {
+    const a = estado.acompanhamentos.find(x => String(x.id) === item.dataset.acompanhamento);
+    $('[data-detalhe]', item).onclick = () => painelOnu(a.olt, a.posicao);
+    const encerrar = $('[data-encerrar]', item);
+    if (encerrar) encerrar.onclick = async () => { await window.pywebview.api.encerrar_acompanhamento(a.id); atualizarAcompanhamentos(); };
+    const dispensar = $('[data-dispensar]', item);
+    if (dispensar) dispensar.onclick = async () => { await window.pywebview.api.dispensar_acompanhamento(a.id); atualizarAcompanhamentos(); };
+  });
+}
+
+function oltsComAcoes(filtro = () => true) {
+  return estado.olts.filter(o => o.tem_acoes && filtro(o));
+}
+
+function opcoesDeOlt(lista, escolhida = '') {
+  return lista.map(o => `<option ${o.nome === escolhida ? 'selected' : ''}>${esc(o.nome)}</option>`).join('');
+}
+
+// ---------- painel de detalhe à direita ----------
+
+// Conta cada abertura: resposta que chega depois de o painel mudar de conteúdo é descartada.
+let aberturaDoPainel = 0;
+
+function painelMudou(abertura) {
+  return abertura !== aberturaDoPainel || $('#painel').hidden;
+}
+
+function abrirPainel(conteudo) {
+  aberturaDoPainel += 1;
+  const painel = $('#painel');
+  painel.innerHTML = conteudo;
+  painel.hidden = false;
+  $('#fundo-painel').hidden = false;
+  $('[data-fechar]', painel).onclick = fecharPainel;
+  return painel;
+}
+
+function fecharPainel() {
+  aberturaDoPainel += 1;
+  $('#painel').hidden = true;
+  $('#painel').innerHTML = '';
+  $('#fundo-painel').hidden = true;
+}
+
+$('#fundo-painel').onclick = fecharPainel;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#painel').hidden && !$('#pedir-senha').open) fecharPainel(); });
+
+function topoDoPainel(titulo, legenda) {
+  return `<div class="painel-topo"><div><h2>${titulo}</h2><p class="legenda">${legenda}</p></div>
+    <button class="botao" data-fechar>Fechar</button></div>`;
+}
+
+// ---------- painel: ONU ----------
+
+const AO_REMOVER = [];
+
+function faixaDeSinal(valor, de, ate) {
+  if (valor === null || valor === undefined) return '<dd class="fraco">sem leitura</dd>';
+  const fora = valor > Math.max(de, ate) || valor < Math.min(de, ate);
+  return `<dd><span class="${fora ? 'critico' : ''}">${dbm(valor)}</span>
+    <span class="legenda">aceitável ${de < 0 ? '−' : '+'}${numero(de)} a ${ate < 0 ? '−' : '+'}${numero(ate)} dBm</span></dd>`;
+}
+
+async function painelOnu(nomeOlt, posicao) {
+  const painel = abrirPainel(`${topoDoPainel(esc(posicao), esc(nomeOlt))}
+    <div class="painel-corpo">${progresso('Lendo a ONU')}</div>`);
+  const abertura = aberturaDoPainel;
+  const r = await api('onu', nomeOlt, posicao);
+  if (painelMudou(abertura)) return;
+  if (r.erro) { $('.painel-corpo', painel).innerHTML = mensagem(r.erro, true); return; }
+  const d = r.ok;
+  const s = d.sinal || {};
+  const pon = d.posicao.split(':')[0];
+  painel.innerHTML = `${topoDoPainel(`<span class="mono">${esc(d.serial)}</span>`,
+    `${esc(d.olt)}, posição ${esc(d.posicao)}, <button class="link" data-pon>PON ${esc(pon)}</button>`)}
+    <div class="painel-corpo">
+      <dl class="fatos">
+        <dt>Estado</dt><dd>${d.online ? 'Online' : `<span class="critico">${esc(estadoLegivel(d.estado) || 'offline')}${d.fora_desde ? ` desde ${esc(d.fora_desde)}` : ''}</span>`}</dd>
+        <dt>Aparelho</dt><dd>${esc(d.aparelho) || '<span class="fraco">sem leitura</span>'}</dd>
+        <dt>Firmware</dt><dd>${esc(d.firmware) || '<span class="fraco">sem leitura</span>'}</dd>
+        ${d.tipo_gravado ? `<dt>Tipo gravado na OLT</dt><dd>${esc(d.tipo_gravado)}</dd>` : ''}
+        ${d.nome ? `<dt>Nome na OLT</dt><dd>${esc(d.nome)}</dd>` : ''}
+        <dt>Distância</dt><dd>${d.distancia_m === null ? '<span class="fraco">sem leitura</span>' : `${numero(d.distancia_m, 0)} m`}</dd>
+      </dl>
+      <section class="secao"><h3>Sinal</h3>
+        <dl class="fatos">
+          <dt>Recebido pela ONU</dt>${faixaDeSinal(s.onu_rx, -8, -27)}
+          <dt>Recebido pela OLT</dt>${faixaDeSinal(s.olt_rx, -8, -28)}
+          <dt>Enviado pela ONU</dt>${faixaDeSinal(s.onu_tx, 0.5, 5)}
+        </dl>
+      </section>
+      <section class="secao"><h3>Ações</h3>
+        <div class="barra" id="botoes-acao">
+          <button class="botao" data-acao="reiniciar" ${d.online ? '' : 'disabled'}>Reiniciar</button>
+          ${d.pode_atualizar ? `<button class="botao" data-acao="atualizar" ${d.online ? '' : 'disabled'}>Atualizar para ${esc(d.firmware_cadastrado)}</button>` : ''}
+          <button class="botao" data-acao="remover">Remover</button>
+        </div>
+        <div id="acao" class="secao"></div>
+      </section>
+      ${d.quedas?.length ? `<section class="secao"><h3>Entradas e quedas</h3><div class="cartao"><table>
+        <thead><tr><th>Entrou</th><th>Saiu</th><th>Causa</th></tr></thead><tbody>${d.quedas.map(q => `
+        <tr><td>${esc(q.entrou) || '<span class="fraco">sem registro</span>'}</td>
+        <td>${esc(q.saiu) || '<span class="fraco">no ar</span>'}</td><td>${esc(q.causa)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
+      ${d.macs?.length ? `<section class="secao"><h3>MACs atrás da ONU</h3><div class="cartao"><table>
+        <thead><tr><th>MAC</th><th>VLAN</th></tr></thead><tbody>${d.macs.map(m => `
+        <tr><td class="mono">${esc(m.mac)}</td><td>${esc(m.vlan)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
+      <details class="configuracao"><summary>Configuração gravada na OLT</summary><pre class="comandos">${esc(d.configuracao)}</pre></details>
+    </div>`;
+  $('[data-fechar]', painel).onclick = fecharPainel;
+  $('[data-pon]', painel).onclick = () => { fecharPainel(); abrirPon(d.olt, pon); };
+  $$('[data-acao]', painel).forEach(b => b.onclick = () => prepararAcao(b.dataset.acao, d));
+}
+
+// ---------- PON ----------
+
+function abrirPon(nomeOlt, pon) {
+  estado.pon = { olt: nomeOlt, pon, filtro: '' };
+  mostrar('pon');
+  lerPon();
+}
+
+async function lerPon() {
+  const p = estado.pon;
+  p.lendo = true;
+  p.aviso = '';
+  if (estado.telaAtual === 'pon') TELAS.pon();
+  const r = await api('pon', p.olt, p.pon);
+  if (estado.pon !== p) return;
+  p.lendo = false;
+  if (r.ok) p.dados = r.ok;
+  else p.aviso = r.cancelado ? 'Leitura cancelada.' : r.erro;
+  if (estado.telaAtual === 'pon') TELAS.pon();
+}
+
+function sinalNaTabela(valor, de, ate) {
+  if (valor === null || valor === undefined) return '';
+  const fora = valor > de || valor < ate;
+  return `<span class="${fora ? 'critico' : ''}">${dbm(valor)}</span>`;
+}
+
+TELAS.pon = function () {
+  const p = estado.pon;
+  const d = p.dados;
+  const porta = d?.porta;
+  tela.innerHTML = `
+    <div class="pagina">
+      <div class="cabecalho-secao">
+        <div><h1>PON <span class="mono">${esc(p.pon)}</span></h1><p class="legenda">${esc(p.olt)}</p></div>
+        <div class="lado" id="pon-lado">${p.lendo ? progresso('Lendo a PON', true) : '<button class="botao" id="ler-pon">Ler de novo</button>'}</div>
+      </div>
+      ${p.aviso ? mensagem(p.aviso, true) : ''}
+      ${d && !p.lendo ? `
+      <dl class="fatos">
+        <dt>Porta</dt><dd>${porta.ativa === null ? '<span class="fraco">sem leitura</span>' : porta.ativa ? 'ativa' : '<span class="critico">inativa</span>'}</dd>
+        <dt>Potência de saída</dt><dd>${porta.tx === null ? '<span class="fraco">sem leitura</span>' : dbm(porta.tx)}</dd>
+        ${porta.ultima_queda ? `<dt>Última queda da porta</dt><dd>${esc(porta.ultima_queda)}${porta.causa ? `, ${esc(porta.causa)}` : ''}</dd>` : ''}
+        ${d.alarmes.filter(a => a.numero === null).map(a => `<dt>Alarme da porta</dt>
+          <dd class="critico" title="${esc(a.texto)}">${esc(a.alarme)} desde ${esc(a.quando)}</dd>`).join('')}
+        <dt>ONUs</dt><dd>${d.online} online de ${d.onus.length} autorizadas; limite ${d.limite}</dd>
+      </dl>
+      <section class="secao">
+        <div class="cabecalho-secao"><h2>ONUs</h2>
+          <input id="filtro-pon" class="largura-media" placeholder="Filtrar" value="${esc(p.filtro)}" spellcheck="false"></div>
+        <div class="cartao rolagem"><table>
+          <thead><tr><th>Nº</th><th>Serial</th><th>Modelo</th><th>Estado</th><th>Recebido pela ONU</th>
+            ${d.tem_olt_rx ? '<th>Recebido pela OLT</th>' : ''}<th>Alarme ativo</th>
+            ${d.familia === 'huawei-ma5800' ? '<th>Nome na OLT</th>' : ''}</tr></thead>
+          <tbody id="linhas-pon"></tbody></table></div>
+        <p class="legenda">Faixa aceitável (GPON classe B+): recebido pela ONU de −8 a −27 dBm; recebido pela OLT de −8 a −28 dBm.</p>
+      </section>` : ''}
+    </div>`;
+  ligarCancelar($('#pon-lado'));
+  const ler = $('#ler-pon');
+  if (ler) ler.onclick = lerPon;
+  if (!d || p.lendo) return;
+  // Alarmes chegam do mais recente para o mais antigo: fica o mais recente de cada ONU.
+  const alarmeDa = {};
+  d.alarmes.filter(a => a.numero !== null).forEach(a => { alarmeDa[a.numero] = alarmeDa[a.numero] || a; });
+  const desenharLinhas = () => {
+    const filtro = p.filtro.toLowerCase();
+    const linhas = d.onus.filter(o => !filtro || [o.posicao, o.serial, o.modelo, o.nome, estadoLegivel(o.estado), alarmeDa[o.numero]?.alarme]
+      .some(t => String(t).toLowerCase().includes(filtro)));
+    $('#linhas-pon').innerHTML = linhas.map(o => `
+      <tr><td><button class="link mono" data-abrir="${esc(o.posicao)}">${o.numero}</button></td>
+      <td class="mono">${esc(o.serial)}</td><td>${esc(o.modelo)}</td>
+      <td class="${o.online ? '' : 'critico'}">${esc(estadoLegivel(o.estado))}</td>
+      <td>${sinalNaTabela(o.onu_rx, -8, -27)}</td>
+      ${d.tem_olt_rx ? `<td>${sinalNaTabela(o.olt_rx, -8, -28)}</td>` : ''}
+      <td>${alarmeDa[o.numero] ? `<span title="${esc(alarmeDa[o.numero].texto)}">${esc(alarmeDa[o.numero].alarme)}
+        <span class="legenda">desde ${esc(alarmeDa[o.numero].quando.slice(0, 10))}</span></span>` : ''}</td>
+      ${d.familia === 'huawei-ma5800' ? `<td>${esc(o.nome)}</td>` : ''}</tr>`).join('')
+      || '<tr><td colspan="8" class="vazio">Nada encontrado.</td></tr>';
+    $$('#linhas-pon [data-abrir]').forEach(b => b.onclick = () => painelOnu(p.olt, b.dataset.abrir));
+  };
+  $('#filtro-pon').oninput = () => { p.filtro = $('#filtro-pon').value; desenharLinhas(); };
+  $$('[data-abrir]', tela).forEach(b => b.onclick = () => painelOnu(p.olt, b.dataset.abrir));
+  desenharLinhas();
+};
+
+const ACOES = {
+  reiniciar: { confirmar: 'Reiniciar agora', enviando: 'Enviando o reinício' },
+  atualizar: { confirmar: 'Atualizar agora', enviando: 'Enviando a atualização' },
+  remover: { confirmar: 'Remover agora', enviando: 'Removendo' },
+};
+
+async function prepararAcao(acao, d) {
+  const area = $('#acao');
+  const botoes = $$('#botoes-acao button');
+  const travar = valor => botoes.forEach(b => { b.disabled = valor || (b.dataset.acao !== 'remover' && !d.online); });
+  travar(true);
+  area.innerHTML = progresso('Conferindo a ONU');
+  const previa = await api(acao, d.olt, d.posicao, d.serial, false);
+  if (previa.erro) { area.innerHTML = mensagem(previa.erro, true); travar(false); return; }
+  area.innerHTML = `${previa.ok.de ? `<p>Firmware ${esc(previa.ok.de)} para ${esc(previa.ok.para)}</p>` : ''}
+    <pre class="comandos">${esc(previa.ok.linhas.join('\n'))}</pre>
+    <div class="barra"><button class="botao-destaque" id="confirmar">${ACOES[acao].confirmar}</button>
+    <button class="botao" id="desistir">Cancelar</button></div>`;
+  $('#desistir').onclick = () => { area.innerHTML = ''; travar(false); };
+  $('#confirmar').onclick = async () => {
+    area.innerHTML = progresso(ACOES[acao].enviando);
+    const r = await api(acao, d.olt, d.posicao, d.serial, true);
+    if (r.erro) { area.innerHTML = mensagem(r.erro, true); return; }
+    if (acao === 'remover') {
+      area.innerHTML = mensagem('ONU removida da OLT.');
+      AO_REMOVER.forEach(funcao => funcao(d.olt, d.posicao));
+      estado.esperando = null;
+      return;
+    }
+    area.innerHTML = mensagem('Comando enviado. ONU em acompanhamento.');
+    atualizarAcompanhamentos();
+  };
+}
+
+// ---------- painel: autorizar ----------
+
+async function painelAutorizar(item) {
+  const legenda = `${esc(item.olt)}, PON ${esc(item.pon)}${item.modelo ? `, ${esc(item.modelo)}` : ''}`;
+  const painel = abrirPainel(`${topoDoPainel(`Autorizar <span class="mono">${esc(item.serial)}</span>`, legenda)}
+    <div class="painel-corpo">${progresso('Lendo a PON')}</div>`);
+  const abertura = aberturaDoPainel;
+  const r = await api('sugerir', item.olt, item.pon, item.modelo || '', item.serial);
+  if (painelMudou(abertura)) return;
+  const corpo = $('.painel-corpo', painel);
+  if (r.erro) { corpo.innerHTML = mensagem(r.erro, true); return; }
+  const s = r.ok;
+  if (!s.perfis.length) { corpo.innerHTML = mensagem('Nenhum perfil de autorização para esta família de OLT no arquivo do provedor.', true); return; }
+  const huawei = item.familia === 'huawei-ma5800';
+  corpo.innerHTML = `
+    <section class="secao" id="ja-gravado">${progresso('Procurando o serial nas OLTs')}</section>
+    <form id="form-autorizar" class="secao" autocomplete="off">
+      <section class="secao"><h3>Tipo de ligação</h3>
+        <div class="cartao opcoes">${s.perfis.map((p, i) => `
+          <label class="opcao"><input type="radio" name="perfil" value="${i}" ${i === 0 ? 'checked' : ''}>
+            <span>${esc(p.ligacao || p.nome)}</span>
+            <span class="legenda">${esc(p.nome)}${i === 0 && p.sugerido ? (s.regra_do_modelo ? '; mais usado para este aparelho nesta OLT' : '; padrão desta OLT') : ''}</span>
+          </label>`).join('')}
+        </div>
+      </section>
+      <section class="secao"><h3>Dados</h3>
+        <div class="barra">
+          <label class="campo"><span>Número</span>
+            <input class="largura-curta" name="numero" type="number" min="${huawei ? 0 : 1}" max="${huawei ? 127 : 128}" value="${s.numero ?? ''}" required>
+            <span class="legenda">${s.numero === null ? 'PON cheia' : `primeiro livre; ${s.ocupadas} de ${s.limite} ocupados`}</span></label>
+          <label class="campo" id="campo-vlan"><span>VLAN</span>
+            <input class="largura-curta" name="vlan" type="number" min="1" max="4094" value="${s.vlan ?? ''}">
+            <span class="legenda">${s.vlan ? 'mais usada na PON' : 'PON sem ONU para comparar'}</span></label>
+          <span id="campos-do-perfil" class="barra"></span>
+        </div>
+        <p class="legenda" id="vlan-fixa" hidden>VLAN fixa no perfil.</p>
+        <p class="legenda" id="formato-campos" hidden>Nome e PPPoE: letras, números e . - _ @, sem espaço.</p>
+      </section>
+      <div class="barra"><button class="botao-destaque" id="conferir" disabled>Conferir comandos</button></div>
+      <div id="previa" class="secao"></div>
+    </form>`;
+
+  const form = $('#form-autorizar');
+  const escolhido = () => s.perfis[Number(form.perfil.value)];
+  // Registro antigo do serial na mesma OLT impede a autorização até ser removido.
+  let bloqueado = true;
+  const pronto = () => {
+    const p = escolhido();
+    $('#conferir').disabled = bloqueado || !form.numero.value || (p.usa_vlan && !form.vlan.value)
+      || p.campos.some(c => !form[`campo-${c}`].value.trim());
+    $('#previa').innerHTML = '';
+  };
+  procurarRegistrosAntigos(item, valor => { bloqueado = valor; pronto(); });
+  const desenharCampos = () => {
+    const p = escolhido();
+    $('#campo-vlan').hidden = !p.usa_vlan;
+    $('#vlan-fixa').hidden = p.usa_vlan;
+    const ordem = Object.keys(ROTULOS_DE_CAMPO);
+    const campos = [...p.campos].sort((a, b) => (ordem.indexOf(a) + 1 || 99) - (ordem.indexOf(b) + 1 || 99));
+    $('#campos-do-perfil').innerHTML = campos.map(c => `
+      <label class="campo"><span>${esc(ROTULOS_DE_CAMPO[c] || c.replace(/_/g, ' '))}</span>
+        <input class="largura-media" name="campo-${esc(c)}" type="${c.includes('senha') ? 'password' : 'text'}" pattern="[\\w.@\\-]{1,64}" required></label>`).join('');
+    $('#formato-campos').hidden = !campos.length;
+    // O nome gravado na OLT é o login PPPoE: acompanha o usuário até ser trocado à mão.
+    const nome = form['campo-nome'];
+    const usuario = form['campo-pppoe_usuario'];
+    if (nome && usuario) {
+      let acompanha = true;
+      usuario.addEventListener('input', () => { if (acompanha) nome.value = usuario.value; });
+      nome.addEventListener('input', () => { acompanha = !nome.value || nome.value === usuario.value; });
+    }
+    pronto();
+  };
+  form.oninput = pronto;
+  $$('input[name="perfil"]', form).forEach(r => r.onchange = desenharCampos);
+  desenharCampos();
+
+  const pedido = () => {
+    const p = escolhido();
+    const campos = Object.fromEntries(p.campos.map(c => [c, form[`campo-${c}`].value.trim()]));
+    return [item.olt, item.pon, Number(form.numero.value), item.serial, p.nome, p.usa_vlan ? form.vlan.value : '', campos];
+  };
+  form.onsubmit = async evento => {
+    evento.preventDefault();
+    if (!form.reportValidity()) return;
+    const previa = $('#previa');
+    $('#conferir').disabled = true;
+    previa.innerHTML = progresso('Conferindo a posição e o serial');
+    const r = await api('autorizar', ...pedido(), false);
+    $('#conferir').disabled = false;
+    if (r.erro) { previa.innerHTML = mensagem(r.erro, true); return; }
+    previa.innerHTML = `<pre class="comandos">${esc(r.ok.linhas.join('\n'))}</pre>
+      <div class="barra"><button type="button" class="botao-destaque" id="autorizar-agora">Autorizar agora</button></div>`;
+    $('#autorizar-agora').onclick = async () => {
+      $$('input, button:not([data-fechar])', form).forEach(e => e.disabled = true);
+      previa.innerHTML = progresso('Enviando o perfil');
+      const fim = await api('autorizar', ...pedido(), true);
+      if (fim.erro) { previa.innerHTML = mensagem(fim.erro, true); return; }
+      if (estado.esperando) {
+        estado.esperando.onus = estado.esperando.onus.filter(o => !(o.olt === item.olt && o.serial === item.serial));
+        if (estado.telaAtual === 'inicio') desenharEsperando();
+      }
+      previa.innerHTML = `${mensagem(`Autorizada em ${fim.ok.posicao}. ONU em acompanhamento.`)}
+        <div class="barra"><button type="button" class="botao" id="ver-onu">Detalhes da ONU</button></div>`;
+      $('#ver-onu').onclick = () => painelOnu(item.olt, fim.ok.posicao);
+      atualizarAcompanhamentos();
+    };
+  };
+}
+
+// A ONU está esperando autorização num PON: qualquer posição gravada com o mesmo
+// serial é registro antigo, que pode ser removido dali mesmo.
+async function procurarRegistrosAntigos(item, bloquear) {
+  const area = $('#ja-gravado');
+  const r = await api('buscar', item.serial);
+  if (!area.isConnected) return;
+  if (r.erro || r.cancelado) {
+    area.innerHTML = mensagem(`Busca do serial nas OLTs: ${r.erro || 'cancelada'}`, true);
+    bloquear(false);
+    return;
+  }
+  const achadas = r.ok.achadas.map(a => ({ ...a, situacao: '' }));
+  const falhas = r.ok.falhas;
+  if (!achadas.length && !falhas.length) { area.innerHTML = ''; area.hidden = true; bloquear(false); return; }
+  const desenhar = () => {
+    const pendenteNaOlt = achadas.some(a => a.olt === item.olt && a.situacao !== 'removida');
+    bloquear(pendenteNaOlt);
+    area.innerHTML = (achadas.length ? `<h3>Serial já gravado</h3>
+      <p class="legenda">Registros antigos do mesmo serial; a ONU está esperando autorização em ${esc(item.olt)}, PON ${esc(item.pon)}.
+        ${pendenteNaOlt ? 'Autorização bloqueada enquanto houver registro nesta OLT.' : ''}</p>
+      <div class="cartao"><table><thead><tr><th>OLT</th><th>Posição</th><th>Resultado</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
+        <tr class="${a.situacao === 'removida' ? 'removida' : ''}"><td>${esc(a.olt)}</td>
+        <td class="mono">${esc(a.posicao)}</td>
+        <td class="quebra ${a.erro ? 'critico' : ''}">${esc(a.situacao)}</td>
+        <td class="acao">${a.situacao === 'removida' ? '' : `<button class="botao" data-remover="${i}">Remover</button>`}</td></tr>
+        ${a.previa ? `<tr class="linha-detalhe"><td colspan="4"><pre class="comandos">${esc(a.previa.join('\n'))}</pre>
+          <div class="barra" style="margin-top:8px"><button class="botao-destaque" data-confirmar="${i}">Remover agora</button>
+          <button class="botao" data-desistir="${i}">Cancelar</button></div></td></tr>` : ''}`).join('')}
+      </tbody></table></div>` : '') + falhas.map(f => mensagem(`${f.olt}: ${f.erro}`, true)).join('');
+    $$('[data-remover]', area).forEach(b => b.onclick = async () => {
+      const a = achadas[b.dataset.remover];
+      a.situacao = 'conferindo';
+      desenhar();
+      const previa = await api('remover', a.olt, a.posicao, item.serial, false);
+      Object.assign(a, previa.erro ? { situacao: previa.erro, erro: true, previa: null } : { situacao: '', erro: false, previa: previa.ok.linhas });
+      desenhar();
+    });
+    $$('[data-desistir]', area).forEach(b => b.onclick = () => { achadas[b.dataset.desistir].previa = null; desenhar(); });
+    $$('[data-confirmar]', area).forEach(b => b.onclick = async () => {
+      const a = achadas[b.dataset.confirmar];
+      Object.assign(a, { situacao: 'removendo', previa: null });
+      desenhar();
+      const fim = await api('remover', a.olt, a.posicao, item.serial, true);
+      Object.assign(a, fim.erro ? { situacao: fim.erro, erro: true } : { situacao: 'removida', erro: false });
+      if (!fim.erro) AO_REMOVER.forEach(f => f(a.olt, a.posicao));
+      desenhar();
+    });
+  };
+  desenhar();
+}
+
+// ---------- início ----------
+
+TELAS.inicio = function () {
+  const comAcoes = oltsComAcoes();
+  tela.innerHTML = `
+    <div class="pagina">
+      <h1>Início</h1>
+      <section class="secao">
+        <form class="barra" id="form-busca" autocomplete="off">
+          <label class="campo"><span>Serial, posição ou PON</span>
+            <input id="busca" class="largura-serial mono" placeholder="ZTEGC0000005, 1/2/1:5 ou 1/2/1" spellcheck="false"></label>
+          <label class="campo"><span>OLT</span><select id="busca-olt" disabled>${opcoesDeOlt(comAcoes)}</select></label>
+          <button class="botao-destaque" id="buscar" disabled>Buscar</button>
+        </form>
+        <div id="resultado-busca"></div>
+      </section>
+      <section class="secao">
+        <div class="cabecalho-secao"><h2>Esperando autorização</h2><div class="lado" id="esperando-lado"></div></div>
+        <div class="cartao" id="esperando"></div>
+      </section>
+    </div>`;
+
+  const campo = $('#busca');
+  const tipoDaBusca = () => {
+    const valor = campo.value.trim();
+    if (POSICAO.test(valor)) return 'posicao';
+    if (PON.test(valor)) return 'pon';
+    return SERIAL.test(valor.replace(/-/g, '')) ? 'serial' : '';
+  };
+  campo.oninput = () => {
+    const tipo = tipoDaBusca();
+    $('#busca-olt').disabled = tipo !== 'posicao' && tipo !== 'pon';
+    $('#buscar').disabled = !tipo;
+    $('#buscar').textContent = { posicao: 'Abrir ONU', pon: 'Abrir PON' }[tipo] || 'Buscar';
+  };
+  $('#form-busca').onsubmit = async evento => {
+    evento.preventDefault();
+    const tipo = tipoDaBusca();
+    if (tipo === 'posicao') { painelOnu($('#busca-olt').value, normalizarPosicao(campo.value)); return; }
+    if (tipo === 'pon') { abrirPon($('#busca-olt').value, campo.value.trim().replace(/-/g, '/')); return; }
+    estado.busca = { serial: campo.value.trim(), lendo: true };
+    desenharBusca();
+    const r = await api('buscar', estado.busca.serial);
+    estado.busca = { serial: estado.busca.serial, resposta: r };
+    if (estado.telaAtual === 'inicio') desenharBusca();
+  };
+  if (estado.busca) { campo.value = estado.busca.serial; campo.oninput(); desenharBusca(); }
+  if (estado.esperando || estado.lendoEsperando) desenharEsperando(); else lerEsperando();
+};
+
+function desenharBusca() {
+  const destino = $('#resultado-busca');
+  if (!destino) return;
+  const b = estado.busca;
+  if (b.lendo) { destino.innerHTML = progresso('Procurando o serial nas OLTs', true); ligarCancelar(destino); return; }
+  const r = b.resposta;
+  if (r.cancelado) { destino.innerHTML = mensagem('Busca cancelada.'); return; }
+  if (r.erro) { destino.innerHTML = mensagem(r.erro, true); return; }
+  const { achadas, falhas } = r.ok;
+  destino.innerHTML = (achadas.length ? `<div class="cartao"><table>
+      <thead><tr><th>OLT</th><th>Posição</th><th>Serial</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
+      <tr><td>${esc(a.olt)}</td><td class="mono">${esc(a.posicao)}</td><td class="mono">${esc(a.serial)}</td>
+      <td class="acao"><button class="botao-sutil" data-i="${i}">Detalhes</button></td></tr>`).join('')}</tbody></table></div>`
+    : mensagem(`${b.serial}: não autorizado nas OLTs lidas.`))
+    + falhas.map(f => mensagem(`${f.olt}: ${f.erro}`, true)).join('');
+  $$('[data-i]', destino).forEach(botao => botao.onclick = () => painelOnu(achadas[botao.dataset.i].olt, achadas[botao.dataset.i].posicao));
+}
+
+async function lerEsperando() {
+  estado.lendoEsperando = true;
+  desenharEsperando();
+  const r = await api('esperando');
+  estado.lendoEsperando = false;
+  if (r.ok) { estado.esperando = r.ok; estado.lidoEm = new Date(); }
+  else estado.esperando = { onus: [], falhas: [], aviso: r.cancelado ? 'Leitura cancelada.' : r.erro };
+  if (estado.telaAtual === 'inicio') desenharEsperando();
+}
+
+function desenharEsperando() {
+  const lado = $('#esperando-lado');
+  const destino = $('#esperando');
+  if (!lado) return;
+  if (estado.lendoEsperando) {
+    lado.innerHTML = progresso('Lendo as OLTs', true);
+    ligarCancelar(lado);
+    destino.innerHTML = '';
+    destino.hidden = true;
+    return;
+  }
+  destino.hidden = false;
+  lado.innerHTML = `${estado.lidoEm ? `<span class="legenda">Lido às ${hora(estado.lidoEm)}</span>` : ''}
+    <button class="botao" id="ler-esperando">Ler de novo</button>`;
+  $('#ler-esperando').onclick = lerEsperando;
+  const { onus, falhas, aviso } = estado.esperando;
+  const semSenha = !oltsComAcoes(o => o.senha_guardada).length;
+  destino.innerHTML = (onus.length ? `<div class="rolagem"><table>
+      <thead><tr><th>OLT</th><th>PON</th><th>Modelo</th><th>Serial</th><th class="acao"></th></tr></thead><tbody>${onus.map((o, i) => `
+      <tr><td>${esc(o.olt)}</td><td class="mono">${esc(o.pon)}</td>
+      <td>${o.modelo ? esc(o.modelo) : '<span class="fraco">não informado pela OLT</span>'}</td>
+      <td class="mono">${esc(o.serial)}</td><td class="acao"><button class="botao" data-i="${i}">Autorizar</button></td></tr>`).join('')}
+      </tbody></table></div>`
+    : `<div class="vazio">${esc(aviso || (semSenha ? 'Nenhuma OLT com senha guardada.' : 'Nenhuma ONU esperando autorização.'))}</div>`)
+    + falhas.map(f => `<div class="vazio critico">${esc(f.olt)}: ${esc(f.erro)}</div>`).join('');
+  $$('[data-i]', destino).forEach(b => b.onclick = () => painelAutorizar(onus[b.dataset.i]));
+}
+
+// ---------- relatórios ----------
+
+TELAS.relatorios = function () {
+  const zte = oltsComAcoes(o => o.familia.startsWith('zte'));
+  const atual = estado.relatorio || { tipo: 'repetidas', olt: zte[0]?.nome || '', dias: 30 };
+  tela.innerHTML = `
+    <div class="pagina">
+      <h1>Relatórios</h1>
+      <form class="barra" id="form-relatorio">
+        <label class="campo"><span>Relatório</span><select name="tipo">${Object.entries(RELATORIOS).map(([valor, nome]) =>
+          `<option value="${valor}" ${valor === atual.tipo ? 'selected' : ''}>${nome}</option>`).join('')}</select></label>
+        <label class="campo"><span>OLT</span><select name="olt" ${zte.length ? '' : 'disabled'}>${opcoesDeOlt(zte, atual.olt)}</select></label>
+        <label class="campo" id="campo-dias"><span>Há mais de (dias)</span><input class="largura-curta" name="dias" type="number" min="1" value="${atual.dias}"></label>
+        <button class="botao-destaque" id="gerar" ${zte.length ? '' : 'disabled'}>Gerar</button>
+      </form>
+      <div id="relatorio-estado"></div>
+      <section class="secao" id="relatorio"></section>
+    </div>`;
+  const form = $('#form-relatorio');
+  const ajustar = () => { $('#campo-dias').hidden = form.tipo.value !== 'paradas'; };
+  form.tipo.onchange = ajustar;
+  ajustar();
+  form.onsubmit = evento => {
+    evento.preventDefault();
+    gerarRelatorio(form.tipo.value, form.olt.value, Number(form.dias.value) || 30);
+  };
+  if (estado.relatorio?.lendo) desenharLendoRelatorio();
+  else if (estado.relatorio?.dados) desenharRelatorio();
+};
+
+function desenharLendoRelatorio() {
+  const destino = $('#relatorio-estado');
+  if (!destino) return;
+  destino.innerHTML = progresso(`Lendo ${estado.relatorio.olt}`, true);
+  ligarCancelar(destino);
+  $('#gerar').disabled = true;
+  $('#relatorio').innerHTML = '';
+}
+
+async function gerarRelatorio(tipo, nomeOlt, dias) {
+  estado.relatorio = { tipo, olt: nomeOlt, dias, lendo: true };
+  desenharLendoRelatorio();
+  const r = tipo === 'paradas' ? await api('paradas', nomeOlt, dias) : await api(tipo, nomeOlt);
+  const relatorio = estado.relatorio;
+  relatorio.lendo = false;
+  if (r.ok) {
+    relatorio.dados = r.ok;
+    relatorio.marcadas = new Set(tipo === 'repetidas' ? r.ok.flatMap(g => g.copias.filter(c => c.remover).map(c => c.posicao)) : []);
+    relatorio.removidas = new Set();
+    relatorio.erros = {};
+    relatorio.filtro = '';
+  }
+  if (estado.telaAtual !== 'relatorios') return;
+  $('#gerar').disabled = false;
+  $('#relatorio-estado').innerHTML = r.cancelado ? mensagem('Relatório cancelado.') : r.erro ? mensagem(r.erro, true) : '';
+  if (r.ok) desenharRelatorio();
+}
+
+function linhasDoRelatorio() {
+  const rel = estado.relatorio;
+  const filtro = (rel.filtro || '').toLowerCase();
+  const passa = (...textos) => !filtro || textos.some(t => String(t).toLowerCase().includes(filtro));
+  if (rel.tipo === 'repetidas') {
+    return rel.dados.filter(g => passa(g.serial, ...g.copias.map(c => c.posicao)))
+      .flatMap(g => g.copias.map((c, i) => ({ ...c, serial: g.serial, situacao: g.situacao, primeira: i === 0, ultima: i === g.copias.length - 1 })));
+  }
+  return rel.dados.onus.filter(o => passa(o.serial, o.posicao));
+}
+
+function desenharRelatorio() {
+  const rel = estado.relatorio;
+  const destino = $('#relatorio');
+  if (rel.tipo === 'ocupacao') {
+    destino.innerHTML = `<div class="cabecalho-secao"><h2>${esc(RELATORIOS.ocupacao)}, ${esc(rel.olt)}</h2>
+        <span class="legenda">${rel.dados.length} PONs com ONU</span></div>
+      <div class="cartao rolagem"><table><thead><tr><th>PON</th><th>ONUs</th><th>Ocupação</th></tr></thead><tbody>${rel.dados.map(p => `
+        <tr><td><button class="link mono" data-pon="${esc(p.pon)}">${esc(p.pon)}</button></td><td>${p.ocupadas} de ${p.limite}</td>
+        <td><div class="medidor ${p.ocupadas / p.limite > .9 ? 'alto' : ''}"><span style="width:${p.ocupadas / p.limite * 100}%"></span></div></td></tr>`).join('')}
+      </tbody></table></div>`;
+    $$('[data-pon]', destino).forEach(b => b.onclick = () => abrirPon(rel.olt, b.dataset.pon));
+    return;
+  }
+  const repetidas = rel.tipo === 'repetidas';
+  const total = repetidas ? `${rel.dados.length} seriais, ${rel.dados.reduce((n, g) => n + g.copias.length, 0)} cópias`
+    : `${rel.dados.onus.length} ONUs`;
+  destino.innerHTML = `
+    <div class="cabecalho-secao">
+      <div><h2>${esc(RELATORIOS[rel.tipo])}, ${esc(rel.olt)}</h2><span class="legenda">${total}</span></div>
+      <div class="lado">
+        <input id="filtro" class="largura-media" placeholder="Filtrar" value="${esc(rel.filtro)}" spellcheck="false">
+        <span class="legenda" id="marcadas"></span>
+        <button class="botao-destaque" id="remover-marcadas">Remover selecionadas</button>
+      </div>
+    </div>
+    <div id="relatorio-acao" class="secao"></div>
+    <div class="cartao rolagem"><table>
+      <thead><tr><th class="selecao"></th>${repetidas ? '<th>Serial</th>' : ''}<th>Posição</th>${repetidas ? '' : '<th>Serial</th>'}
+        <th>Estado</th><th>Última queda</th>${repetidas ? '<th>Situação</th>' : ''}<th>Resultado</th></tr></thead>
+      <tbody id="linhas-relatorio"></tbody></table></div>`;
+  $('#filtro').oninput = () => { rel.filtro = $('#filtro').value; desenharLinhasDoRelatorio(); };
+  $('#remover-marcadas').onclick = removerMarcadas;
+  desenharLinhasDoRelatorio();
+}
+
+function desenharLinhasDoRelatorio() {
+  const rel = estado.relatorio;
+  const repetidas = rel.tipo === 'repetidas';
+  const linhas = linhasDoRelatorio();
+  $('#linhas-relatorio').innerHTML = linhas.map(l => {
+    const removida = rel.removidas.has(l.posicao);
+    const classes = [removida ? 'removida' : '', repetidas && !l.ultima ? 'dentro' : ''].join(' ');
+    const queda = l.ultima_queda || (repetidas ? '' : '<span class="fraco">sem registro na OLT</span>');
+    return `<tr class="${classes}">
+      <td class="selecao"><input type="checkbox" data-posicao="${esc(l.posicao)}" ${rel.marcadas.has(l.posicao) ? 'checked' : ''} ${removida ? 'disabled' : ''}
+        aria-label="Selecionar ${esc(l.posicao)}"></td>
+      ${repetidas ? `<td class="mono">${l.primeira ? esc(l.serial) : ''}</td>` : ''}
+      <td><button class="link mono" data-abrir="${esc(l.posicao)}">${esc(l.posicao)}</button></td>
+      ${repetidas ? '' : `<td class="mono">${esc(l.serial)}</td>`}
+      <td>${esc(estadoLegivel(l.estado))}</td><td>${queda}</td>
+      ${repetidas ? `<td class="${l.situacao !== 'uma online' ? 'atencao' : ''}">${l.primeira ? esc(l.situacao) : ''}</td>` : ''}
+      <td>${removida ? 'removida' : rel.erros[l.posicao] ? `<span class="critico">${esc(rel.erros[l.posicao])}</span>` : ''}</td></tr>`;
+  }).join('') || `<tr><td colspan="8" class="vazio">Nada encontrado.</td></tr>`;
+  $$('#linhas-relatorio [data-posicao]').forEach(c => c.onchange = () => {
+    if (c.checked) rel.marcadas.add(c.dataset.posicao); else rel.marcadas.delete(c.dataset.posicao);
+    contarMarcadas();
+  });
+  $$('#linhas-relatorio [data-abrir]').forEach(b => b.onclick = () => painelOnu(rel.olt, b.dataset.abrir));
+  contarMarcadas();
+}
+
+function contarMarcadas() {
+  const n = estado.relatorio.marcadas.size;
+  $('#marcadas').textContent = `${n} ${n === 1 ? 'selecionada' : 'selecionadas'}; até ${LIMITE_DO_LOTE} por vez`;
+  $('#remover-marcadas').disabled = n === 0 || !!$('#relatorio-acao').innerHTML.trim();
+}
+
+function proximasMarcadas() {
+  const rel = estado.relatorio;
+  const serialDe = posicao => rel.tipo === 'repetidas'
+    ? rel.dados.find(g => g.copias.some(c => c.posicao === posicao)).serial
+    : rel.dados.onus.find(o => o.posicao === posicao).serial;
+  return linhasDoRelatorio().map(l => l.posicao).filter(p => rel.marcadas.has(p)).slice(0, LIMITE_DO_LOTE)
+    .map(posicao => ({ olt: rel.olt, posicao, serial: serialDe(posicao) }));
+}
+
+async function removerMarcadas() {
+  const rel = estado.relatorio;
+  const area = $('#relatorio-acao');
+  const itens = proximasMarcadas();
+  $('#remover-marcadas').disabled = true;
+  area.innerHTML = progresso(`Conferindo ${quantasOnus(itens.length)}`);
+  const previa = await api('remover_lote', itens, false);
+  if (previa.erro) { area.innerHTML = mensagem(previa.erro, true); contarMarcadas(); return; }
+  const prontas = previa.ok.filter(i => !i.erro);
+  previa.ok.filter(i => i.erro).forEach(i => { rel.erros[i.posicao] = i.erro; rel.marcadas.delete(i.posicao); });
+  desenharLinhasDoRelatorio();
+  if (!prontas.length) { area.innerHTML = ''; return; }
+  area.innerHTML = `<pre class="comandos">${esc(prontas.map(i => `# ${i.posicao} ${i.serial}\n${i.linhas.join('\n')}`).join('\n\n'))}</pre>
+    <div class="barra"><button class="botao-destaque" id="remover-agora">Remover ${quantasOnus(prontas.length)} agora</button>
+    <button class="botao" id="desistir">Cancelar</button></div>`;
+  $('#desistir').onclick = () => { area.innerHTML = ''; contarMarcadas(); };
+  $('#remover-agora').onclick = async () => {
+    area.innerHTML = progresso('Removendo');
+    const fim = await api('remover_lote', prontas.map(({ olt, posicao, serial }) => ({ olt, posicao, serial })), true);
+    if (fim.erro) { area.innerHTML = mensagem(fim.erro, true); return; }
+    fim.ok.forEach(i => {
+      rel.marcadas.delete(i.posicao);
+      if (i.erro) rel.erros[i.posicao] = i.erro; else rel.removidas.add(i.posicao);
+    });
+    area.innerHTML = '';
+    estado.esperando = null;
+    if (estado.telaAtual === 'relatorios') desenharLinhasDoRelatorio();
+  };
+}
+
+AO_REMOVER.push((nomeOlt, posicao) => {
+  const rel = estado.relatorio;
+  if (rel?.dados && rel.olt === nomeOlt && rel.removidas) {
+    rel.removidas.add(posicao);
+    rel.marcadas.delete(posicao);
+    if (estado.telaAtual === 'relatorios') desenharLinhasDoRelatorio();
+  }
+});
+
+// ---------- remoção em lote ----------
+
+TELAS.lote = function () {
+  const comAcoes = oltsComAcoes();
+  if (!estado.lote.length) estado.lote = [{ olt: comAcoes[0]?.nome || '', posicao: '', serial: '' }];
+  tela.innerHTML = `
+    <div class="pagina">
+      <h1>Remoção em lote</h1>
+      <div class="cartao"><table>
+        <thead><tr><th>OLT</th><th>Posição</th><th>Serial</th><th>Resultado</th><th class="acao"></th></tr></thead>
+        <tbody id="linhas-lote"></tbody></table></div>
+      <div class="barra centro">
+        <button class="botao" id="adicionar">Adicionar linha</button>
+        <button class="botao-destaque" id="conferir-lote">Conferir comandos</button>
+        <span class="legenda" id="contagem"></span>
+      </div>
+      <div id="lote-previa" class="secao"></div>
+    </div>`;
+  const prontos = () => estado.lote.filter(i => i.olt && POSICAO.test(i.posicao) && SERIAL.test(i.serial.replace(/-/g, '')));
+  const atualizar = () => {
+    $('#contagem').textContent = `${prontos().length} de ${LIMITE_DO_LOTE}`;
+    $('#adicionar').disabled = estado.lote.length >= LIMITE_DO_LOTE;
+    $('#conferir-lote').disabled = !prontos().length;
+  };
+  const desenhar = () => {
+    $('#linhas-lote').innerHTML = estado.lote.map((item, i) => `
+      <tr><td><select data-i="${i}" data-campo="olt">${opcoesDeOlt(comAcoes, item.olt)}</select></td>
+      <td><input class="largura-media mono" data-i="${i}" data-campo="posicao" value="${esc(item.posicao)}" spellcheck="false"></td>
+      <td><input class="largura-serial mono" data-i="${i}" data-campo="serial" value="${esc(item.serial)}" spellcheck="false"></td>
+      <td class="quebra">${item.resultado ? (item.erro ? `<span class="critico">${esc(item.resultado)}</span>` : esc(item.resultado)) : ''}</td>
+      <td class="acao"><button class="botao-sutil" data-tirar="${i}">Tirar</button></td></tr>`).join('');
+    $$('[data-campo]', $('#linhas-lote')).forEach(campo => campo.oninput = () => {
+      Object.assign(estado.lote[campo.dataset.i], { [campo.dataset.campo]: campo.value.trim(), resultado: '', erro: false });
+      $('#lote-previa').innerHTML = '';
+      atualizar();
+    });
+    $$('[data-tirar]').forEach(b => b.onclick = () => { estado.lote.splice(Number(b.dataset.tirar), 1); desenhar(); });
+    atualizar();
+  };
+  $('#adicionar').onclick = () => {
+    estado.lote.push({ olt: estado.lote.at(-1)?.olt || comAcoes[0]?.nome || '', posicao: '', serial: '' });
+    desenhar();
+  };
+  $('#conferir-lote').onclick = async () => {
+    estado.lote.forEach(i => { i.posicao = normalizarPosicao(i.posicao); });
+    desenhar();
+    const itens = prontos().map(({ olt, posicao, serial }) => ({ olt, posicao, serial }));
+    const area = $('#lote-previa');
+    area.innerHTML = progresso('Conferindo cada ONU');
+    const r = await api('remover_lote', itens, false);
+    if (r.erro) { area.innerHTML = mensagem(r.erro, true); return; }
+    r.ok.forEach(res => {
+      const item = estado.lote.find(i => i.olt === res.olt && i.posicao === res.posicao);
+      Object.assign(item, { resultado: res.erro || 'conferida', erro: !!res.erro });
+    });
+    desenhar();
+    const prontas = r.ok.filter(i => !i.erro);
+    area.innerHTML = prontas.length ? `<pre class="comandos">${esc(prontas.map(i => `# ${i.olt} ${i.posicao} ${i.serial}\n${i.linhas.join('\n')}`).join('\n\n'))}</pre>
+      <div class="barra"><button class="botao-destaque" id="remover-lote">Remover ${quantasOnus(prontas.length)} agora</button></div>` : '';
+    if (!prontas.length) return;
+    $('#remover-lote').onclick = async () => {
+      area.innerHTML = progresso('Removendo');
+      const fim = await api('remover_lote', prontas.map(({ olt, posicao, serial }) => ({ olt, posicao, serial })), true);
+      if (fim.erro) { area.innerHTML = mensagem(fim.erro, true); return; }
+      fim.ok.forEach(res => {
+        const item = estado.lote.find(i => i.olt === res.olt && i.posicao === res.posicao);
+        Object.assign(item, { resultado: res.erro || 'removida', erro: !!res.erro });
+        if (!res.erro) AO_REMOVER.forEach(f => f(res.olt, res.posicao));
+      });
+      estado.esperando = null;
+      area.innerHTML = '';
+      if (estado.telaAtual === 'lote') desenhar();
+    };
+  };
+  desenhar();
+};
+
+// ---------- registro ----------
+
+TELAS.registro = function () {
+  const hoje = new Date();
+  const semana = new Date(hoje.getTime() - 6 * 86400000);
+  estado.registro = estado.registro || { de: diaIso(semana), ate: diaIso(hoje), olt: '', texto: '', pagina: 1 };
+  const f = estado.registro;
+  tela.innerHTML = `
+    <div class="pagina">
+      <h1>Registro</h1>
+      <form class="barra" id="form-registro">
+        <label class="campo"><span>De</span><input type="date" name="de" value="${f.de}"></label>
+        <label class="campo"><span>Até</span><input type="date" name="ate" value="${f.ate}"></label>
+        <label class="campo"><span>OLT</span><select name="olt"><option value="">Todas</option>${opcoesDeOlt(estado.olts, f.olt)}</select></label>
+        <label class="campo"><span>Serial ou posição</span><input class="largura-media mono" name="texto" value="${esc(f.texto)}" spellcheck="false"></label>
+        <button class="botao-destaque">Buscar</button>
+      </form>
+      <div class="cartao"><table>
+        <thead><tr><th>Data</th><th>OLT</th><th>Alteração</th></tr></thead><tbody id="linhas-registro"></tbody></table></div>
+      <div class="barra centro" id="paginas"></div>
+    </div>`;
+  const form = $('#form-registro');
+  form.onsubmit = evento => {
+    evento.preventDefault();
+    Object.assign(f, { de: form.de.value, ate: form.ate.value, olt: form.olt.value, texto: form.texto.value.trim(), pagina: 1 });
+    lerRegistro();
+  };
+  lerRegistro();
+};
+
+async function lerRegistro() {
+  const f = estado.registro;
+  $('#linhas-registro').innerHTML = `<tr><td colspan="3">${progresso('Lendo o registro')}</td></tr>`;
+  const r = await api('registro', f.de, f.ate, f.olt, f.texto, f.pagina);
+  if (estado.telaAtual !== 'registro') return;
+  if (r.erro) { $('#linhas-registro').innerHTML = `<tr><td colspan="3" class="critico">${esc(r.erro)}</td></tr>`; return; }
+  const { entradas, total, pagina, paginas, por_pagina: porPagina } = r.ok;
+  f.pagina = pagina;
+  $('#linhas-registro').innerHTML = entradas.map((e, i) => `
+    <tr data-i="${i}"><td>${esc(e.data)}</td><td>${esc(e.olt)}</td><td class="quebra">${esc(e.acao)}</td></tr>`).join('')
+    || '<tr><td colspan="3" class="vazio">Nenhuma alteração no período.</td></tr>';
+  $$('#linhas-registro tr[data-i]').forEach(linha => linha.onclick = () => {
+    const aberta = linha.nextElementSibling?.classList.contains('linha-detalhe');
+    if (aberta) { linha.nextElementSibling.remove(); return; }
+    linha.insertAdjacentHTML('afterend', `<tr class="linha-detalhe"><td colspan="3"><pre class="comandos">${esc(entradas[linha.dataset.i].texto)}</pre></td></tr>`);
+  });
+  const primeira = total ? (pagina - 1) * porPagina + 1 : 0;
+  $('#paginas').innerHTML = `<span class="legenda">${primeira}–${Math.min(pagina * porPagina, total)} de ${total}</span>
+    <button class="botao" id="anterior" ${pagina <= 1 ? 'disabled' : ''}>Anterior</button>
+    <button class="botao" id="proxima" ${pagina >= paginas ? 'disabled' : ''}>Próxima</button>`;
+  $('#anterior').onclick = () => { f.pagina -= 1; lerRegistro(); };
+  $('#proxima').onclick = () => { f.pagina += 1; lerRegistro(); };
+}
+
+// ---------- OLT ----------
+
+TELAS.olt = function (nome) {
+  const olt = estado.olts.find(o => o.nome === nome);
+  tela.innerHTML = `
+    <div class="pagina">
+      <h1>${esc(olt.nome)}</h1>
+      <dl class="fatos">
+        <dt>Modelo</dt><dd>${esc(olt.descricao)}</dd>
+        <dt>Endereço</dt><dd class="mono">${esc(olt.ip)}</dd>
+        <dt>Situação</dt><dd id="situacao-olt" data-olt="${esc(olt.nome)}">${situacaoDaOlt(olt, '')}</dd>
+        ${olt.tem_acoes ? `<dt>Senha</dt><dd id="senha-olt">${olt.senha_guardada ? 'guardada neste computador' : 'não guardada'}</dd>` : ''}
+      </dl>
+      ${olt.tem_acoes ? `
+      <section class="secao"><h2>${olt.senha_guardada ? 'Trocar senha' : 'Guardar senha'}</h2>
+        <form class="barra" id="form-olt" autocomplete="off">
+          <label class="campo"><span>Senha de acesso</span><input type="password" name="senha" required></label>
+          <label class="campo"><span>Senha do modo privilegiado</span><input type="password" name="privilegiada"></label>
+          <button class="botao-destaque" disabled>Conferir e guardar</button>
+        </form>
+        <div id="resultado-olt"></div>
+      </section>` : ''}
+    </div>`;
+  const form = $('#form-olt');
+  if (!form) return;
+  form.senha.oninput = () => { $('button', form).disabled = !form.senha.value; };
+  form.onsubmit = async evento => {
+    evento.preventDefault();
+    $('button', form).disabled = true;
+    $('#resultado-olt').innerHTML = progresso('Conferindo na OLT');
+    const r = await window.pywebview.api.guardar_senha(nome, form.senha.value, form.privilegiada.value || null);
+    if (r.erro) {
+      $('#resultado-olt').innerHTML = mensagem(r.senha?.tipo === 'privilegiado' ? 'A OLT pediu a senha do modo privilegiado.' : r.erro, true);
+      $('button', form).disabled = false;
+      return;
+    }
+    form.reset();
+    await carregarOlts();
+    $('#senha-olt').textContent = 'guardada neste computador';
+    $('#resultado-olt').innerHTML = mensagem('Senha conferida na OLT e guardada.');
+  };
+};
+
+// ---------- começo ----------
+
+function telaSemProvedor(r) {
+  tela.innerHTML = `
+    <div class="pagina">
+      <h1>Arquivo do provedor</h1>
+      ${mensagem(r.erro, true)}
+      <dl class="fatos">
+        <dt>Local esperado</dt><dd class="mono">${esc(r.arquivo)}</dd>
+        <dt>Modelo</dt><dd class="mono">provedor.exemplo.json</dd>
+      </dl>
+      <div class="barra"><button class="botao" id="abrir-pasta">Abrir a pasta</button></div>
+    </div>`;
+  $('#abrir-pasta').onclick = () => window.pywebview.api.abrir_pasta();
+}
+
+window.addEventListener('pywebviewready', async () => {
+  const r = await carregarOlts();
+  if (r.erro) { telaSemProvedor(r); return; }
+  mostrar('inicio');
+  atualizarAlcance();
+  setInterval(atualizarAlcance, 60000);
+  atualizarAcompanhamentos();
+  setInterval(atualizarAcompanhamentos, 2000);
+});

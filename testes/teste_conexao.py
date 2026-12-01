@@ -1,35 +1,38 @@
-"""Testes do programa contra OLTs simuladas, sem tocar em OLT real. Uso: python testes/teste_conexao.py"""
+"""Testes do programa contra OLTs simuladas, do jeito que a janela chama. Uso: python testes/teste_conexao.py"""
 
+import faulthandler
 import json
-import re
+import socket
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
-PASTA_PROGRAMA = Path(__file__).resolve().parent.parent / 'programa'
-sys.path.insert(0, str(PASTA_PROGRAMA))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
-import getpass
 import keyring
 from keyring.backend import KeyringBackend
 
-import coletar
-import consultar
-import guardar_senhas
-import senhas
-import leitura_por_familia as lpf
+from olt import alteracoes, servico, sessao_ssh
+from olt.acesso import SenhaNaoGuardada, SenhaRecusada
+from olt.familias import ComandoRecusado, conferir_consulta, conferir_navegacao
+from olt.servico import ErroDaAcao, Servico
 from olt_simulada import OltSimulada
 
 
 class CofreNaMemoria(KeyringBackend):
     priority = 1
+
     def __init__(self):
         self.dados = {}
+
     def get_password(self, s, u):
         return self.dados.get((s, u))
+
     def set_password(self, s, u, p):
         self.dados[(s, u)] = p
+
     def delete_password(self, s, u):
         if (s, u) not in self.dados:
             raise keyring.errors.PasswordDeleteError
@@ -38,17 +41,13 @@ class CofreNaMemoria(KeyringBackend):
 
 cofre = CofreNaMemoria()
 keyring.set_keyring(cofre)
-respostas_digitadas = []
-perguntas_feitas = []
 
-
-def getpass_falso(pergunta=''):
-    perguntas_feitas.append(pergunta)
-    return respostas_digitadas.pop(0)
-
-
-getpass.getpass = getpass_falso
-senhas.getpass.getpass = getpass_falso
+# A OLT simulada responde na hora; as esperas pensadas para a OLT real caem.
+sessao_ssh.SILENCIO_PARA_PROMPT, sessao_ssh.SILENCIO_NO_LOGIN = 0.1, 0.2
+servico.INTERVALO_S, servico.ESPERA_MAXIMA_S = 0.3, 20
+servico.INTERVALO_FIRMWARE_S, servico.ESPERA_FIRMWARE_S = 0.3, 20
+# Caso travado mostra onde parou em vez de prender o terminal.
+faulthandler.dump_traceback_later(300, exit=True)
 
 falhas = []
 
@@ -59,261 +58,355 @@ def conferir(nome, condicao, detalhe=''):
         falhas.append(nome)
 
 
-def rodar(pasta, olts, nome_olt=None):
-    arquivo = pasta / 'provedor.json'
-    arquivo.write_text(json.dumps({'olts': olts}), encoding='utf-8')
-    for velho in pasta.glob('coleta-*.txt'):
-        velho.unlink()
-    sys.argv = ['coletar.py', '--provedor', str(arquivo)] + (['--olt', nome_olt] if nome_olt else [])
-    coletar.main()
-    return next(pasta.glob('coleta-*.txt')).read_text(encoding='utf-8')
-
-
-def permitida_ou_vazia(linha, familia):
-    if linha == '':
-        return True
+def erro_de(funcao, *args, **kwargs):
     try:
-        lpf.conferir_linha(linha, familia)
+        funcao(*args, **kwargs)
+    except Exception as erro:
+        return erro
+    return None
+
+
+def alteradas(olt, desde):
+    return [linha for linha in olt.executadas[desde:]
+            if linha not in ('', 'enable') and not linha.startswith(('show', 'display', 'dir'))]
+
+
+def texto_do_registro(pasta):
+    return ''.join(a.read_text(encoding='utf-8') for a in sorted((pasta / 'registro').glob('*.txt')))
+
+
+def linha_permitida(linha, familia):
+    if linha in ('', 'enable') or linha.startswith(('yes', 'y')) and len(linha) <= 3:
         return True
-    except lpf.ComandoRecusado:
-        return False
+    for conferencia in (lambda: conferir_consulta(linha, familia), lambda: conferir_navegacao(linha, familia)):
+        try:
+            conferencia()
+            return True
+        except ComandoRecusado:
+            pass
+    for acao in alteracoes.LINHAS_DE_ALTERACAO:
+        try:
+            alteracoes.conferir_alteracao(linha, familia, acao)
+            return True
+        except ComandoRecusado:
+            pass
+    return False
 
 
-# A OLT simulada responde na hora; as esperas pensadas para a OLT real caem.
-import sessao_ssh
-sessao_ssh.SILENCIO_PARA_PROMPT, sessao_ssh.SILENCIO_DEPOIS_DA_AJUDA, sessao_ssh.SILENCIO_NO_LOGIN = 0.1, 0.2, 0.2
-# Caso travado mostra onde parou em vez de prender o terminal.
-import faulthandler
-faulthandler.dump_traceback_later(240, exit=True)
+PERFIL_C600 = {'nome': 'PONTE', 'familia': 'zte-c600', 'ligacao': 'ponte', 'tipo_onu': 'F601', 'linhas': [
+    'configure terminal', 'interface gpon_olt-{pon}', 'onu {numero} type {tipo} sn {serial}', 'exit',
+    'interface gpon_onu-{pon}:{numero}', 'name {nome}', 'sn-bind enable sn', 'tcont 1 profile INTERNET',
+    'gemport 1 name INTERNET tcont 1', 'exit', 'interface vport-{pon}.{numero}:1',
+    'service-port 1 user-vlan {vlan} vlan {vlan}', 'exit;', 'pon-onu-mng gpon_onu-{pon}:{numero}',
+    'vlan port eth_0/1 mode tag vlan {vlan}', 'service 1 gemport 1 vlan {vlan}', 'exit']}
+PERFIL_PPPOE = dict(PERFIL_C600, nome='ROTEADOR', ligacao='roteador PPPoE', linhas=PERFIL_C600['linhas'][:-3] + [
+    'service 1 gemport 1 vlan {vlan}', 'wan-ip 1 ipv4 mode pppoe username {pppoe_usuario} password {pppoe_senha} '
+    'vlan-profile INT-{vlan} host 1', 'exit'])
+PERFIL_PERIGOSO = dict(PERFIL_C600, nome='PERIGOSO', linhas=PERFIL_C600['linhas'][:3] + ['no onu 1'])
+PERFIL_C300 = dict(PERFIL_C600, nome='C300', familia='zte-c300')
+PERFIL_HUAWEI = {'nome': 'PONTE HW', 'familia': 'huawei-ma5800', 'ligacao': 'ponte', 'linhas': [
+    'config', 'interface gpon {frame}/{placa}',
+    'ont add {porta} {numero} sn-auth {serial} omci ont-lineprofile-id {vlan} ont-srvprofile-id {vlan} desc {nome}',
+    'ont port native-vlan {porta} {numero} eth 1 vlan {vlan} priority 0', 'quit',
+    'service-port vlan {vlan} gpon {pon} ont {numero} gemport 1 multi-service user-vlan {vlan} tag-transform translate']}
 
-# ---------- OLTs simuladas ----------
 c300 = OltSimulada('zte', chave='dss', legado=True)
 c600 = OltSimulada('zte', usuario='op6', senha='s6', senha_enable='e6')
 hw = OltSimulada('huawei', usuario='hw', senha='h1')
-fh = OltSimulada('fiberhome', usuario='fh', senha='f1', senha_enable='fe')
-olts = [
-    {'nome': 'C300 legado', 'familia': 'zte-c300', 'ip': '127.0.0.1', 'porta': c300.porta, 'usuario': 'op'},
+quebrada = OltSimulada('zte', usuario='q', senha='q1', senha_enable='qe')
+OLTS = [
+    {'nome': 'C300', 'familia': 'zte-c300', 'ip': '127.0.0.1', 'porta': c300.porta, 'usuario': 'op'},
     {'nome': 'C600', 'familia': 'zte-c600', 'ip': '127.0.0.1', 'porta': c600.porta, 'usuario': 'op6'},
     {'nome': 'Huawei', 'familia': 'huawei-ma5800', 'ip': '127.0.0.1', 'porta': hw.porta, 'usuario': 'hw'},
-    {'nome': 'Fiberhome', 'familia': 'fiberhome-an5516', 'ip': '127.0.0.1', 'porta': fh.porta, 'usuario': 'fh'},
+    {'nome': 'Quebrada', 'familia': 'zte-c600', 'ip': '127.0.0.1', 'porta': quebrada.porta, 'usuario': 'q'},
+    {'nome': 'Fiberhome', 'familia': 'fiberhome-an5516', 'ip': '127.0.0.1', 'porta': 1, 'usuario': 'fh'},
 ]
+PROVEDOR = {
+    'olts': OLTS,
+    'perfis': [PERFIL_C600, PERFIL_PPPOE, PERFIL_PERIGOSO, PERFIL_C300, PERFIL_HUAWEI],
+    'regras': [{'olt': 'C600', 'modelo': 'AN5506', 'perfis': ['ROTEADOR', 'PONTE']},
+               {'olt': 'C600', 'modelo': '*', 'perfis': ['PONTE']}],
+    'firmwares': [{'olt': 'C600', 'modelo': 'F601V7.0', 'arquivo': 'F601P1N34.bin', 'versao': 'V7.0.10P1N34'}],
+}
 
 with tempfile.TemporaryDirectory() as tmp:
     pasta = Path(tmp)
-    respostas_digitadas[:] = ['s1', 'e1', 's6', 'e6', 'h1', 'f1', 'fe']
-    relatorio = rodar(pasta, olts)
+    (pasta / 'provedor.json').write_text(json.dumps(PROVEDOR), encoding='utf-8')
+    s = Servico(pasta / 'provedor.json')
 
+    # ---------- senhas ----------
+    lista = {o['nome']: o for o in s.olts()}
+    conferir('lista de OLTs: sem senha guardada e Fiberhome sem ações',
+             not lista['C600']['senha_guardada'] and lista['C600']['tem_acoes'] and not lista['Fiberhome']['tem_acoes'])
+    erro = erro_de(s.onu, 'C600', '1/2/1:5')
+    conferir('sem senha guardada: avisa qual OLT e qual senha', isinstance(erro, SenhaNaoGuardada) and erro.olt == 'C600'
+             and erro.tipo == 'login', repr(erro))
+    erro = erro_de(s.guardar_senha, 'C600', 'errada')
+    conferir('senha errada recusada e não guardada', isinstance(erro, SenhaRecusada) and not cofre.dados, repr(erro))
+    erro = erro_de(s.guardar_senha, 'C600', 's6')
+    conferir('sem senha do modo privilegiado: pede essa senha', isinstance(erro, SenhaNaoGuardada) and erro.tipo == 'privilegiado',
+             repr(erro))
+    erro = erro_de(s.guardar_senha, 'C600', 's6', 'e6')
+    conferir('senhas certas guardadas no cofre', erro is None and len(cofre.dados) == 2, f'{erro!r} {list(cofre.dados)}')
+    s.guardar_senha('C300', 's1', 'e1')
+    s.guardar_senha('Huawei', 'h1')
+    s.guardar_senha('Quebrada', 'q1', 'qe')
     conferir('C300 conecta só com ssh-dss, group1, aes128-cbc e hmac-sha1',
-             c300.algoritmos and c300.algoritmos[1] == 'ssh-dss' and c300.algoritmos[4] == ('diffie-hellman-group1-sha1',), str(c300.algoritmos))
-    for nome, olt, fam in [('C300', c300, 'zte-c300'), ('C600', c600, 'zte-c600'), ('Huawei', hw, 'huawei-ma5800'), ('Fiberhome', fh, 'fiberhome-an5516')]:
-        estranhas = [l for l in olt.executadas if not permitida_ou_vazia(l, fam)]
-        conferir(f'{nome}: OLT só recebeu linhas da lista', not estranhas, str(estranhas))
-        conferir(f'{nome}: todos os passos rodaram', len(olt.executadas) >= len(lpf.FAMILIAS[fam]['passos']), str(olt.executadas))
-    conferir('ajuda apagou o prefixo antes do Enter (nenhum "show pon" executado)', 'show pon' not in c600.executadas, str(c600.executadas))
-    conferir('ajuda chegou à OLT', 'show pon ' in c600.ajudas, str(c600.ajudas))
-    conferir('paginação ZTE: segunda página no relatório', 'FHTT00000009' in relatorio)
-    conferir('paginação: sem resto do aviso', not re.search(r'More', relatorio))
-    conferir('Huawei: pergunta de Enter respondida e segunda página lida', 'ZYXE-8C8D8E8F' in relatorio)
-    conferir('Fiberhome: login dentro da CLI e modo privilegiado', 'AN5516-06 RP1000' in relatorio and 'Admin\\gpononu#' in relatorio)
-    conferir('senha na saída mascarada', 'segredo123' not in relatorio and 'fulano' in relatorio and 'password ***' in relatorio)
-    conferir('nenhuma senha digitada aparece no relatório', not any(s in relatorio for s in ['s1', 'e1', 's6', 'e6', 'h1', 'f1', 'fe']) or
-             not re.search(r'\b(s1|e1|s6|e6|h1|f1|fe)\b', relatorio))
-    conferir('senhas guardadas no cofre depois do login', len(cofre.dados) == 7, str(len(cofre.dados)))
+             c300.algoritmos[1] == 'ssh-dss' and c300.algoritmos[4] == ('diffie-hellman-group1-sha1',), str(c300.algoritmos))
+    quebrada.senha = 'trocada'
 
-    perguntas_feitas.clear()
-    respostas_digitadas[:] = []
-    rodar(pasta, olts)
-    conferir('segunda execução não pergunta senha', not perguntas_feitas, str(perguntas_feitas))
+    # ---------- ONUs esperando e busca ----------
+    resultado = s.esperando()
+    por_olt = {}
+    for item in resultado['onus']:
+        por_olt.setdefault(item['olt'], []).append(item)
+    conferir('esperando C600: modelo real e segunda página lida',
+             {'olt': 'C600', 'familia': 'zte-c600', 'pon': '1/2/1', 'modelo': 'AN5506-01-A', 'serial': 'FHTT0000A009'} in por_olt.get('C600', [])
+             and len(por_olt['C600']) == 30, str(por_olt.get('C600', [])[-2:]))
+    conferir('esperando C300: serial sem modelo', [(i['pon'], i['serial']) for i in por_olt.get('C300', [])] == [('1/2/1', 'FHTT0000A009')])
+    conferir('esperando Huawei: Enter respondido, páginas lidas e serial em texto',
+             [i['serial'] for i in por_olt.get('Huawei', [])] == ['HWTCABCD1234', 'ZYXE8C8D8E8F'], str(por_olt.get('Huawei')))
+    conferir('esperando: OLT com senha recusada aparece como falha', [f['olt'] for f in resultado['falhas']] == ['Quebrada'],
+             str(resultado['falhas']))
+    conferir('senha recusada sai do cofre', not any(u.startswith('login|q@') for _, u in cofre.dados), str(list(cofre.dados)))
 
-    # senha errada guardada: é esquecida e pedida de novo depois
-    cofre.dados[('olt-command-manager', 'login|hw@127.0.0.1:%d' % hw.porta)] = 'errada'
-    relatorio = rodar(pasta, olts, 'Huawei')
-    conferir('senha recusada aparece no relatório', 'senha recusados' in relatorio, relatorio[-300:])
-    conferir('senha recusada sai do cofre', ('olt-command-manager', 'login|hw@127.0.0.1:%d' % hw.porta) not in cofre.dados)
+    achadas = s.buscar('ZTEGC0000005')['achadas']
+    conferir('busca por serial ZTE', sorted((a['olt'], a['posicao']) for a in achadas) == [('C300', '1/2/1:5'), ('C600', '1/2/1:5')], str(achadas))
+    achadas = s.buscar('HWTC-00A0B0C0')['achadas']
+    conferir('busca por serial Huawei digitado em texto', [(a['olt'], a['posicao']) for a in achadas] == [('Huawei', '0/1/8:69')], str(achadas))
+    conferir('busca com serial curto recusada', isinstance(erro_de(s.buscar, 'ZTEG1'), ErroDaAcao))
 
-    # confirmação inesperada: sessão encerrada sem responder
-    hw2 = OltSimulada('huawei', usuario='hw', senha='h1', pedir_confirmacao_em='display ont-lineprofile gpon all')
-    respostas_digitadas[:] = ['h1']
-    relatorio = rodar(pasta, [{'nome': 'HuaweiConfirma', 'familia': 'huawei-ma5800', 'ip': '127.0.0.1', 'porta': hw2.porta, 'usuario': 'hw'}])
-    conferir('confirmação: sessão encerrada', 'pediu uma confirmação' in relatorio, relatorio[-300:])
-    conferir('confirmação: nenhuma resposta enviada', not any(l.startswith('RESPOSTA:') for l in hw2.executadas), str(hw2.executadas))
+    # ---------- detalhes da ONU ----------
+    d = s.onu('C600', '1/2/1:5')
+    conferir('detalhes ZTE: estado, aparelho, firmware, sinal, distância, quedas e MAC',
+             d['online'] and d['aparelho'] == 'ZTEG F601V7.0' and d['firmware'] == 'V7.0.10P1N24' and d['sinal']['onu_rx'] == -19.8
+             and d['sinal']['olt_rx'] == -21.5 and d['distancia_m'] == 1234 and d['quedas'][1]['causa'] == 'DyingGasp'
+             and d['macs'] == [{'mac': '0012.3456.789a', 'vlan': 201}], str(d))
+    conferir('detalhes ZTE: senha da configuração mascarada e firmware disponível',
+             'segredo123' not in d['configuracao'] and 'fulano' in d['configuracao'] and d['pode_atualizar'], d['configuracao'])
+    d = s.onu('Huawei', '0/1/8:69')
+    conferir('detalhes Huawei: nome, aparelho, sinal lido dentro da interface e queda',
+             d['nome'] == 'cliente2' and d['aparelho'] == 'HWTC EG8041X7-10' and d['sinal']['onu_rx'] == -20.15
+             and d['quedas'][1]['causa'] == 'dying-gasp' and not d['quedas'][0]['saiu'] and d['serial'] == 'HWTC00A0B0C0', str(d))
+    conferir('detalhes de posição vazia', 'não há ONU' in str(erro_de(s.onu, 'C600', '1/2/1:77')))
+    conferir('Fiberhome sem ações', isinstance(erro_de(s.onu, 'Fiberhome', '1/1/1:1'), ErroDaAcao))
 
-    import contextlib, io
+    # ---------- PON ----------
+    pon = s.pon('C600', '1/2/2')
+    conferir('PON C600: porta, sinal recebido pela ONU e pela OLT e alarme só desta PON',
+             pon['porta'] == {'ativa': True, 'tx': 5.433, 'ultima_queda': '', 'causa': ''}
+             and [(o['posicao'], o['online'], o['onu_rx'], o['olt_rx']) for o in pon['onus']] == [('1/2/2:3', False, None, None)]
+             and [(a['alarme'], a['numero']) for a in pon['alarmes']] == [('ONU sem energia', 3)] and pon['tem_olt_rx'], str(pon))
+    pon = s.pon('C600', '1-2-1')
+    conferir('PON C600 escrita com hífen e ONUs em ordem de número', pon['pon'] == '1/2/1'
+             and [o['numero'] for o in pon['onus']] == [1, 5] and pon['onus'][0]['onu_rx'] == -21.5, str(pon['onus']))
+    pon = s.pon('C300', '1/2/1')
+    conferir('PON C300: sem sinal recebido pela OLT e alarme de perda de sinal na porta',
+             not pon['tem_olt_rx'] and all(o['olt_rx'] is None for o in pon['onus'])
+             and [(a['alarme'], a['numero']) for a in pon['alarmes']] == [('perda de sinal na PON', None)], str(pon['alarmes']))
+    pon = s.pon('Huawei', '0/1/8')
+    conferir('PON Huawei: resumo, sinal na OLT, porta e alarme da ONT',
+             [(o['posicao'], o['serial'], o['onu_rx'], o['olt_rx']) for o in pon['onus']] == [('0/1/8:69', 'HWTC00A0B0C0', -18.41, -24.56)]
+             and pon['porta']['causa'] == 'LOS' and pon['porta']['tx'] == 5.6
+             and [(a['alarme'], a['numero']) for a in pon['alarmes']] == [('ONU sem energia', 69)], str(pon))
+    conferir('PON cancelada antes da primeira consulta', isinstance(erro_de(s.pon, 'C600', '1/2/1', parar=lambda: True), servico.Cancelado))
+    conferir('posição escrita com hífen', s.onu('C600', '1-2-1-5')['posicao'] == '1/2/1:5')
 
-    def rodar_programa(modulo, argumentos):
-        sys.argv = ['x', '--provedor', str(pasta / 'provedor.json')] + argumentos
-        saida = io.StringIO()
-        codigo = 0
-        with contextlib.redirect_stdout(saida):
-            try:
-                modulo.main()
-            except SystemExit as fim:
-                codigo = fim.code
-        return saida.getvalue(), codigo
+    # ---------- relatórios ----------
+    repetidas = s.repetidas('C600')
+    conferir('repetidos: a cópia online fica e a fora do ar vem marcada para remover', repetidas == [
+        {'serial': 'ZTEGC0000001', 'situacao': 'uma online', 'copias': [
+            {'posicao': '1/2/1:1', 'estado': 'working', 'remover': False, 'ultima_queda': ''},
+            {'posicao': '1/2/2:3', 'estado': 'OffLine', 'remover': True, 'ultima_queda': ''}]}], str(repetidas))
+    paradas = s.paradas('C600', 30)
+    conferir('relatório de fora do ar há mais de 30 dias', [(o['posicao'], o['ultima_queda']) for o in paradas['onus']]
+             == [('1/2/2:3', '2026-10-01 08:00:00')], str(paradas['onus']))
+    conferir('ocupação das PONs', paradas['ocupacao'] == [{'pon': '1/2/1', 'ocupadas': 2, 'limite': 128},
+                                                          {'pon': '1/2/2', 'ocupadas': 1, 'limite': 128}], str(paradas['ocupacao']))
+    conferir('relatório só para ZTE', isinstance(erro_de(s.repetidas, 'Huawei'), ErroDaAcao))
+    conferir('relatório cancelado para antes da primeira PON',
+             isinstance(erro_de(s.repetidas, 'C600', parar=lambda: True), servico.Cancelado))
+    conferir('leitura em todas as OLTs cancelada', isinstance(erro_de(s.esperando, parar=lambda: True), servico.Cancelado))
+    alcance = s.alcance()
+    conferir('alcance: OLTs simuladas respondem e a desligada não', alcance['C600'] and alcance['Huawei']
+             and 'Fiberhome' not in alcance, str(alcance))
 
-    (pasta / 'provedor.json').write_text(json.dumps({'olts': olts}), encoding='utf-8')
-
-    # ---------- guardar_senhas ----------
-    cofre.dados.clear()
-    perguntas_feitas.clear()
-    respostas_digitadas[:] = ['errada', 's1', 'e1']
-    saida, _ = rodar_programa(guardar_senhas, ['--olt', 'C300 legado'])
-    conferir('guardar_senhas: senha errada recusada e pedida de novo', 'recusados' in saida and 'conferida e guardada' in saida, saida)
-    conferir('guardar_senhas: guarda login e modo privilegiado', len(cofre.dados) == 2, str(cofre.dados.keys()))
-    perguntas_feitas.clear()
-    saida, _ = rodar_programa(guardar_senhas, ['--olt', 'C300 legado'])
-    conferir('guardar_senhas: senha guardada que funciona não é pedida', not perguntas_feitas and 'conferida' in saida, saida)
-
-    # ---------- consultar ----------
+    # ---------- reiniciar ----------
     antes = len(c300.executadas)
-    saida, codigo = rodar_programa(consultar, ['--olt', 'C300 legado', 'show onu-type gpon'])
-    conferir('consultar: devolve a resposta com senha mascarada', 'ONU type' in saida and 'segredo123' not in saida and codigo == 0, saida)
-    conferir('consultar: OLT recebeu a consulta', 'show onu-type gpon' in c300.executadas[antes:], str(c300.executadas[antes:]))
-    saida, codigo = rodar_programa(consultar, ['--olt', 'C300 legado', '--ajuda', 'show gpon'])
-    conferir('consultar: ajuda', 'GPON information' in saida and 'show gpon ' in c300.ajudas, saida)
-    antes = len(c300.executadas)
-    saida, codigo = rodar_programa(consultar, ['--olt', 'C300 legado', 'show onu; no onu 1'])
-    conferir('consultar: linha com alteração recusada antes de chegar à OLT',
-             codigo and 'falhou' in str(codigo) and not any('no onu' in l for l in c300.executadas[antes:]), f'{codigo} {c300.executadas[antes:]}')
-    perguntas_feitas.clear()
-    saida, codigo = rodar_programa(consultar, ['--olt', 'Fiberhome', 'show version'])
-    conferir('consultar: sem senha guardada avisa e não pergunta', 'não está guardada' in str(codigo) and not perguntas_feitas, str(codigo))
-    respostas_digitadas[:] = ['f1', 'fe']
-    rodar_programa(guardar_senhas, ['--olt', 'Fiberhome'])
-    antes = len(fh.executadas)
-    saida, codigo = rodar_programa(consultar, ['--olt', 'Fiberhome', '--pasta', 'gpononu', 'show version'])
-    conferir('consultar: pasta da Fiberhome antes da consulta', fh.executadas[antes:][-2:] == ['cd gpononu', 'show version'], str(fh.executadas[antes:]))
-
-    # ---------- ajuda de comando de alteração ----------
-    antes = len(c300.executadas)
-    saida, codigo = rodar_programa(consultar, ['--olt', 'C300 legado', '--ajuda-alteracao', 'no onu'])
-    conferir('ajuda de alteração: lista as opções', 'GPON information' in saida and 'no onu ' in c300.ajudas, saida)
-    conferir('ajuda de alteração: nada executado (nenhum Enter)', [l for l in c300.executadas[antes:] if l != 'enable'] == [], str(c300.executadas[antes:]))
-    hw3 = OltSimulada('huawei', usuario='hw', senha='h1')
-    olts_hw3 = olts + [{'nome': 'HuaweiAjuda', 'familia': 'huawei-ma5800', 'ip': '127.0.0.1', 'porta': hw3.porta, 'usuario': 'hw'}]
-    (pasta / 'provedor.json').write_text(json.dumps({'olts': olts_hw3}), encoding='utf-8')
-    respostas_digitadas[:] = ['h1']
-    rodar_programa(guardar_senhas, ['--olt', 'HuaweiAjuda'])
-    antes = len(hw3.executadas)
-    saida, codigo = rodar_programa(consultar, ['--olt', 'HuaweiAjuda', '--ajuda-alteracao', 'ont delete 1'])
-    conferir('ajuda de alteração: pedido de Enter da Huawei não é respondido',
-             'pediu Enter' in str(codigo) and [l for l in hw3.executadas[antes:] if l != 'enable'] == [], f'{codigo} {hw3.executadas[antes:]}')
-    # ---------- contexto de configuração só para a ajuda ----------
-    antes = len(c300.executadas)
-    saida, codigo = rodar_programa(consultar, ['--olt', 'C300 legado', '--contexto', 'configure terminal',
-                                               '--contexto', 'interface gpon-olt_1/2/1', '--ajuda-alteracao', 'onu 1'])
-    conferir('contexto: entra e mostra a ajuda sem executar o comando',
-             [l for l in c300.executadas[antes:] if l != 'enable'] == ['configure terminal', 'interface gpon-olt_1/2/1']
-             and 'onu 1 ' in c300.ajudas, str(c300.executadas[antes:]))
-    antes = len(c300.executadas)
-    saida, codigo = rodar_programa(consultar, ['--olt', 'C300 legado', '--contexto', 'configure terminal',
-                                               '--contexto', 'interface gpon-olt_1/2/99', '--ajuda-alteracao', 'no onu'])
-    conferir('contexto: erro da OLT encerra sem a ajuda', 'recusou' in str(codigo) and 'no onu ' not in c300.ajudas[-1:], f'{codigo} {c300.ajudas[-1:]}')
-    saida, codigo = rodar_programa(consultar, ['--olt', 'C300 legado', '--contexto', 'configure terminal', 'show onu-type gpon'])
-    conferir('consulta dentro de contexto', 'ONU type' in saida and not codigo, f'{codigo} {saida[:200]}')
-    saida, codigo = rodar_programa(consultar, ['--olt', 'C300 legado', '--contexto', 'configure terminal', 'onu 1 reboot'])
-    conferir('linha de alteração dentro de contexto continua recusada', 'falhou' in str(codigo), str(codigo))
-
-    # ---------- reiniciar ONU ----------
-    import reiniciar
-    import onu as modulo_onu
-    modulo_onu.INTERVALO_S, modulo_onu.ESPERA_MAXIMA_S = 0.5, 40
-
-    antes = len(c300.executadas)
-    saida, codigo = rodar_programa(reiniciar, ['--olt', 'C300 legado', '--onu', '1/2/1:5'])
-    conferir('reiniciar sem serial só mostra', 'ZTEGC0000005' in saida and 'reboot' not in c300.executadas[antes:], saida)
-    saida, codigo = rodar_programa(reiniciar, ['--olt', 'C300 legado', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005'])
-    conferir('reiniciar sem --executar só mostra', 'nada foi feito' in saida and 'reboot' not in c300.executadas[antes:], saida)
-    saida, codigo = rodar_programa(reiniciar, ['--olt', 'C300 legado', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000009', '--executar'])
-    conferir('reiniciar com serial errado não faz nada', 'não é o da ONU' in str(codigo) and 'reboot' not in c300.executadas[antes:], str(codigo))
+    previa = s.reiniciar('C300', '1/2/1:5', 'ZTEGC0000005')
+    conferir('reiniciar sem executar só mostra as linhas', previa['linhas'] == ['configure terminal', 'pon-onu-mng gpon-onu_1/2/1:5', 'reboot']
+             and not alteradas(c300, antes), str(alteradas(c300, antes)))
+    erro = erro_de(s.reiniciar, 'C300', '1/2/1:5', 'ZTEGC0000009', executar=True)
+    conferir('reiniciar com serial errado não faz nada', 'não ZTEGC0000009' in str(erro) and not alteradas(c300, antes), repr(erro))
     c300.offline = True
-    saida, codigo = rodar_programa(reiniciar, ['--olt', 'C300 legado', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--executar'])
-    conferir('reiniciar ONU offline não faz nada', 'não está online' in str(codigo) and 'reboot' not in c300.executadas[antes:], str(codigo))
+    erro = erro_de(s.reiniciar, 'C300', '1/2/1:5', 'ZTEGC0000005', executar=True)
+    conferir('reiniciar ONU fora do ar não faz nada', 'não está online' in str(erro) and not alteradas(c300, antes), repr(erro))
     c300.offline = False
-    saida, codigo = rodar_programa(reiniciar, ['--olt', 'C300 legado', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--executar'])
-    novas = [l for l in c300.executadas[antes:] if l != 'enable' and not l.startswith('show')]
-    conferir('reiniciar ZTE: só navegação e reboot', novas[:3] == ['configure terminal', 'pon-onu-mng gpon-onu_1/2/1:5', 'reboot'], str(novas))
-    conferir('reiniciar ZTE: respondeu yes à pergunta de reinício e viu voltar', c300.respostas[-1:] == ['yes'] and 'voltou online' in saida, saida)
+    avisos = []
+    r = s.reiniciar('C300', '1/2/1:5', 'ZTEGC0000005', executar=True, avisar=avisos.append)
+    conferir('reiniciar ZTE: só navegação e reboot', alteradas(c300, antes) == ['configure terminal', 'pon-onu-mng gpon-onu_1/2/1:5', 'reboot'],
+             str(alteradas(c300, antes)))
+    conferir('reiniciar ZTE: respondeu yes, viu cair e voltar', c300.respostas[-1:] == ['yes'] and r['online']
+             and any('OffLine' in a for a in avisos), f'{r} {avisos}')
+    antes = len(hw.executadas)
+    r = s.reiniciar('Huawei', '0/1/8:69', 'HWTC00A0B0C0', executar=True)
+    conferir('reiniciar Huawei: navegação e ont reset de uma ONT', alteradas(hw, antes) == ['config', 'interface gpon 0/1', 'ont reset 8 69']
+             and hw.respostas[-1:] == ['y'] and r['online'], f'{alteradas(hw, antes)} {r}')
+    hw.pergunta_de_reinicio = 'This will erase the configuration. Continue? (y/n)[n]:'
+    respostas = len(hw.respostas)
+    erro = erro_de(s.reiniciar, 'Huawei', '0/1/8:69', 'HWTC00A0B0C0', executar=True)
+    conferir('pergunta que não é de reinício: não responde', 'confirmação' in str(erro) and len(hw.respostas) == respostas, repr(erro))
+    hw.pergunta_de_reinicio = None
 
-    (pasta / 'provedor.json').write_text(json.dumps({'olts': olts_hw3}), encoding='utf-8')
-    antes = len(hw3.executadas)
-    saida, codigo = rodar_programa(reiniciar, ['--olt', 'HuaweiAjuda', '--onu', '0/1/8:69', '--serial', 'HWTC00A0B0C0', '--executar'])
-    novas = [l for l in hw3.executadas[antes:] if l != 'enable' and not l.startswith('display')]
-    conferir('reiniciar Huawei: navegação e ont reset de uma ONT', novas[:3] == ['config', 'interface gpon 0/1', 'ont reset 8 69'], str(novas))
-    conferir('reiniciar Huawei: respondeu y e viu voltar', hw3.respostas[-1:] == ['y'] and 'voltou online' in saida, saida)
+    # ---------- confirmação inesperada numa leitura ----------
+    c600.pedir_confirmacao_em = 'show gpon onu detail-info'
+    respostas = len(c600.respostas)
+    erro = erro_de(s.onu, 'C600', '1/2/1:5')
+    conferir('confirmação inesperada: sessão encerrada sem responder', 'confirmação' in str(erro) and len(c600.respostas) == respostas, repr(erro))
+    c600.pedir_confirmacao_em = None
 
-    hw3.pergunta_de_reinicio = 'This will erase the configuration. Continue? (y/n)[n]:'
-    respostas_antes = len(hw3.respostas)
-    saida, codigo = rodar_programa(reiniciar, ['--olt', 'HuaweiAjuda', '--onu', '0/1/8:69', '--serial', 'HWTC00A0B0C0', '--executar'])
-    conferir('pergunta que não é de reinício: não responde', 'confirmação' in str(codigo) and len(hw3.respostas) == respostas_antes, f'{codigo} {hw3.respostas}')
-    hw3.pergunta_de_reinicio = None
-    (pasta / 'provedor.json').write_text(json.dumps({'olts': olts}), encoding='utf-8')
+    # ---------- remover ----------
+    antes = len(c600.executadas)
+    previa = s.remover('C600', '1/2/1:5', 'ZTEGC0000005')
+    conferir('remover sem executar só mostra', previa['linhas'] == ['configure terminal', 'interface gpon_olt-1/2/1', 'no onu 5']
+             and not alteradas(c600, antes))
+    r = s.remover('C600', '1/2/1:5', 'ZTEGC0000005', executar=True)
+    conferir('remover ZTE: só configure, interface da PON e no onu', alteradas(c600, antes) == previa['linhas'] and r['removida']
+             and '1/2/1:5' not in c600.onus, str(alteradas(c600, antes)))
+    registro = texto_do_registro(pasta)
+    conferir('remover: configuração anterior guardada e mascarada', 'configuração antes de remover 1/2/1:5' in registro
+             and 'tcont 1 profile INTERNET' in registro and 'segredo123' not in registro, registro[-400:])
+    antes = len(hw.executadas)
+    r = s.remover('Huawei', '0/1/8:69', '4857544300A0B0C0', executar=True)
+    conferir('remover Huawei: portas de serviço da própria ONT e depois a ONT',
+             alteradas(hw, antes) == ['config', 'undo service-port 4410', 'undo service-port 4411', 'interface gpon 0/1', 'ont delete 8 69', 'quit']
+             and 4412 in hw.servicos and '0/1/8:69' not in hw.onus, str(alteradas(hw, antes)))
 
-    # ---------- remover e autorizar (C600) ----------
-    import remover
-    import autorizar
-    perfil_ponte = {'nome': 'PONTE', 'familia': 'zte-c600', 'tipo_onu': 'F601', 'linhas': [
-        'configure terminal', 'interface gpon_olt-{pon}', 'onu {numero} type {tipo} sn {serial}', 'exit',
-        'interface gpon_onu-{pon}:{numero}', 'name {nome}', 'sn-bind enable sn', 'tcont 1 profile INTERNET',
-        'gemport 1 name INTERNET tcont 1', 'exit', 'interface vport-{pon}.{numero}:1',
-        'service-port 1 user-vlan {vlan} vlan {vlan}', 'exit;', 'pon-onu-mng gpon_onu-{pon}:{numero}',
-        'vlan port eth_0/1 mode tag vlan {vlan}', 'service 1 gemport 1 vlan {vlan}', 'exit']}
-    perfil_perigoso = dict(perfil_ponte, nome='PERIGOSO', linhas=perfil_ponte['linhas'][:3] + ['no onu 1'])
-    perfil_c300 = dict(perfil_ponte, nome='C300', familia='zte-c300')
-    (pasta / 'provedor.json').write_text(json.dumps({'olts': olts, 'perfis': [perfil_ponte, perfil_perigoso, perfil_c300]}), encoding='utf-8')
-    respostas_digitadas[:] = ['s6', 'e6']
-    rodar_programa(guardar_senhas, ['--olt', 'C600'])
-    alteracoes_feitas = lambda desde: [l for l in c600.executadas[desde:] if l not in ('', 'enable') and not l.startswith('show')]
+    # ---------- autorizar ----------
+    sugestao = s.sugerir('C600', '1/2/1', 'AN5506-01-A', 'FHTT0000A009')
+    conferir('sugestão: número livre, VLAN da PON e perfil mais usado primeiro',
+             sugestao['numero'] == 2 and sugestao['vlan'] == 201 and [p['nome'] for p in sugestao['perfis']][:3] == ['ROTEADOR', 'PONTE', 'PERIGOSO']
+             and sugestao['perfis'][0]['campos'] == ['nome', 'pppoe_senha', 'pppoe_usuario'] and sugestao['perfis'][0]['sugerido']
+             and not sugestao['perfis'][2]['sugerido'] and sugestao['regra_do_modelo'], str(sugestao))
+    conferir('sugestão sem regra do modelo usa a padrão da OLT',
+             not s.sugerir('C600', '1/2/1', 'F670L', 'ZTEG00000001')['regra_do_modelo'])
+    sugestao = s.sugerir('Huawei', '0/1/8')
+    conferir('sugestão Huawei começa no 0', sugestao['numero'] == 0 and sugestao['vlan'] == 4010, str(sugestao))
 
     antes = len(c600.executadas)
-    saida, codigo = rodar_programa(remover, ['--olt', 'C600', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000009'])
-    conferir('remover com serial errado não faz nada', 'não é o da ONU' in str(codigo) and not alteracoes_feitas(antes), f'{codigo} {alteracoes_feitas(antes)}')
-    saida, codigo = rodar_programa(remover, ['--olt', 'C600', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--executar'])
-    conferir('remover: só configure, interface da PON e no onu', alteracoes_feitas(antes) == ['configure terminal', 'interface gpon_olt-1/2/1', 'no onu 5'], str(alteracoes_feitas(antes)))
-    conferir('remover: posição vazia e ONU esperando autorização', 'removida' in saida and '1/2/1:5' not in c600.onus and 'ZTEGC0000005' in c600.uncfg, f'{codigo} {saida}')
-    registro = (pasta / 'registro-alteracoes.txt').read_text(encoding='utf-8')
-    conferir('remover: configuração anterior guardada no registro', 'configuração antes de remover 1/2/1:5' in registro and 'tcont 1 profile INTERNET' in registro, registro[-400:])
-
+    previa = s.autorizar('C600', '1/2/1', 5, 'ZTEGC0000005', 'PONTE', 201, {'nome': 'cliente1'})
+    conferir('autorizar sem executar só mostra', len(previa['linhas']) == 17 and not alteradas(c600, antes))
     antes = len(c600.executadas)
-    saida, codigo = rodar_programa(autorizar, ['--olt', 'C600', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--perfil', 'PONTE', '--vlan', '201', '--nome', 'cliente1'])
-    conferir('autorizar sem --executar não altera', 'nada foi feito' in saida and not alteracoes_feitas(antes) and 'esperando autorização' in saida, f'{codigo} {saida[-300:]}')
-    saida, codigo = rodar_programa(autorizar, ['--olt', 'C600', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--perfil', 'PERIGOSO', '--vlan', '201', '--nome', 'cliente1', '--executar'])
-    conferir('autorizar: perfil com linha proibida recusado antes de conectar', 'recusado pela trava' in str(codigo) and not alteracoes_feitas(antes), str(codigo))
-    saida, codigo = rodar_programa(autorizar, ['--olt', 'C600', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--perfil', 'C300', '--vlan', '201', '--nome', 'cliente1', '--executar'])
-    conferir('autorizar: perfil de outra família recusado', 'é da família zte-c300' in str(codigo), str(codigo))
-    saida, codigo = rodar_programa(autorizar, ['--olt', 'C600', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--perfil', 'PONTE', '--vlan', '201', '--nome', 'cliente1', '--nome', 'x;reboot', '--executar'])
-    conferir('autorizar: nome com caractere estranho recusado', 'recusado pela trava' in str(codigo) and not alteracoes_feitas(antes), str(codigo))
+    erro = erro_de(s.autorizar, 'C600', '1/2/1', 5, 'ZTEGC0000005', 'PERIGOSO', 201, {'nome': 'cliente1'}, executar=True)
+    conferir('perfil com linha proibida recusado antes de conectar', isinstance(erro, ComandoRecusado) and len(c600.executadas) == antes, repr(erro))
+    erro = erro_de(s.autorizar, 'C600', '1/2/1', 5, 'ZTEGC0000005', 'C300', 201, {'nome': 'cliente1'}, executar=True)
+    conferir('perfil de outra família recusado', 'outra família' in str(erro), repr(erro))
+    erro = erro_de(s.autorizar, 'C600', '1/2/1', 5, 'ZTEGC0000005', 'PONTE', 201, {'nome': 'x;reboot'}, executar=True)
+    conferir('nome com caractere estranho recusado', isinstance(erro, ComandoRecusado) and len(c600.executadas) == antes, repr(erro))
+    erro = erro_de(s.autorizar, 'C600', '1/2/1', 5, 'ZTEGC0000005', 'ROTEADOR', 201, {'nome': 'cliente1'}, executar=True)
+    conferir('campo do perfil sem valor recusado', 'pppoe' in str(erro) and len(c600.executadas) == antes, repr(erro))
+    erro = erro_de(s.autorizar, 'C600', '1/2/1', 1, 'ZTEGC0000005', 'PONTE', 201, {'nome': 'cliente1'}, executar=True)
+    conferir('posição ocupada recusada', 'já tem a ONU' in str(erro) and not alteradas(c600, antes), repr(erro))
+    erro = erro_de(s.autorizar, 'C600', '1/2/1', 7, 'ZTEGC0000001', 'PONTE', 201, {'nome': 'cliente1'}, executar=True)
+    conferir('serial já autorizado em outra posição recusado', 'já está autorizado em 1/2/1:1' in str(erro) and not alteradas(c600, antes),
+             repr(erro))
     c600.falhar_em = 'tcont'
-    saida, codigo = rodar_programa(autorizar, ['--olt', 'C600', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--perfil', 'PONTE', '--vlan', '201', '--nome', 'cliente1', '--executar'])
-    conferir('autorizar: erro da OLT para no passo e avisa', 'parou no passo 8' in str(codigo) and 'service-port 1 user-vlan 201 vlan 201' not in c600.executadas[antes:], str(codigo))
+    erro = erro_de(s.autorizar, 'C600', '1/2/1', 5, 'ZTEGC0000005', 'PONTE', 201, {'nome': 'cliente1'}, executar=True)
+    conferir('erro da OLT para no passo e avisa', 'parou no passo 8' in str(erro)
+             and 'service-port 1 user-vlan 201 vlan 201' not in c600.executadas[antes:], repr(erro))
     c600.falhar_em = None
     c600.onus.pop('1/2/1:5', None)
-    c600.uncfg.append('ZTEGC0000005')
     antes = len(c600.executadas)
-    saida, codigo = rodar_programa(autorizar, ['--olt', 'C600', '--onu', '1/2/1:5', '--serial', 'ZTEGC0000005', '--perfil', 'PONTE', '--vlan', '201', '--nome', 'cliente1', '--executar'])
-    esperado = ['configure terminal', 'interface gpon_olt-1/2/1', 'onu 5 type F601 sn ZTEGC0000005', 'exit', 'interface gpon_onu-1/2/1:5',
-                'name cliente1', 'sn-bind enable sn', 'tcont 1 profile INTERNET', 'gemport 1 name INTERNET tcont 1', 'exit',
-                'interface vport-1/2/1.5:1', 'service-port 1 user-vlan 201 vlan 201', 'exit', 'pon-onu-mng gpon_onu-1/2/1:5',
-                'vlan port eth_0/1 mode tag vlan 201', 'service 1 gemport 1 vlan 201', 'exit']
-    conferir('autorizar: linhas exatas do perfil', alteracoes_feitas(antes) == esperado, str(alteracoes_feitas(antes)))
-    conferir('autorizar: ONU gravada e online', c600.onus.get('1/2/1:5') == 'ZTEGC0000005' and 'online em' in saida, saida[-300:])
-    antes = len(c600.executadas)
-    saida, codigo = rodar_programa(autorizar, ['--olt', 'C600', '--onu', '1/2/1:6', '--serial', 'ZTEGC0000005', '--perfil', 'PONTE', '--vlan', '201', '--nome', 'cliente1', '--executar'])
-    conferir('autorizar: serial já autorizado em outra posição é recusado', 'já está autorizado' in str(codigo) and not alteracoes_feitas(antes), str(codigo))
-    (pasta / 'provedor.json').write_text(json.dumps({'olts': olts}), encoding='utf-8')
+    r = s.autorizar('C600', '1/2/1', 5, 'ZTEGC0000005', 'ROTEADOR', 201,
+                    {'nome': 'cliente1', 'pppoe_usuario': 'cliente1', 'pppoe_senha': 'segredo9'}, executar=True)
+    conferir('autorizar: linhas exatas do perfil e ONU online', alteradas(c600, antes) == [
+                 'configure terminal', 'interface gpon_olt-1/2/1', 'onu 5 type F601 sn ZTEGC0000005', 'exit', 'interface gpon_onu-1/2/1:5',
+                 'name cliente1', 'sn-bind enable sn', 'tcont 1 profile INTERNET', 'gemport 1 name INTERNET tcont 1', 'exit',
+                 'interface vport-1/2/1.5:1', 'service-port 1 user-vlan 201 vlan 201', 'exit', 'pon-onu-mng gpon_onu-1/2/1:5',
+                 'service 1 gemport 1 vlan 201',
+                 'wan-ip 1 ipv4 mode pppoe username cliente1 password segredo9 vlan-profile INT-201 host 1', 'exit']
+             and r['online'] and c600.onus['1/2/1:5']['serial'] == 'ZTEGC0000005', str(alteradas(c600, antes)))
+    conferir('autorizar: senha do PPPoE mascarada no que volta para a tela e no registro',
+             'segredo9' not in json.dumps(r) and 'segredo9' not in texto_do_registro(pasta))
+    antes = len(hw.executadas)
+    r = s.autorizar('Huawei', '0/1/8', 69, 'HWTC00A0B0C0', 'PONTE HW', 4010, {'nome': 'cliente2'}, executar=True)
+    conferir('autorizar Huawei: serial vai em hexadecimal e porta de serviço é criada',
+             'ont add 8 69 sn-auth 4857544300A0B0C0 omci ont-lineprofile-id 4010 ont-srvprofile-id 4010 desc cliente2' in alteradas(hw, antes)
+             and any(p == '0/1/8:69' for p, _ in hw.servicos.values()) and r['online'], str(alteradas(hw, antes)))
 
-    # chave do equipamento trocada no mesmo endereço
+    # ---------- remoção em lote ----------
+    conferir('lote com mais de 10 recusado', 'no máximo 10' in str(erro_de(s.remover_lote, [{'olt': 'C600', 'posicao': '1/2/1:1', 'serial': 'x'}] * 11)))
+    antes = len(c600.executadas)
+    lote = s.remover_lote([{'olt': 'C600', 'posicao': '1/2/1:1', 'serial': 'ZTEGC0000009'},
+                           {'olt': 'C600', 'posicao': '1/2/1:5', 'serial': 'ZTEGC0000005'}], executar=True)
+    conferir('lote: serial errado fica de fora e o certo sai', 'erro' in lote[0] and lote[1].get('removida')
+             and alteradas(c600, antes) == ['configure terminal', 'interface gpon_olt-1/2/1', 'no onu 5'], f'{lote} {alteradas(c600, antes)}')
+
+    # ---------- firmware ----------
+    previa = s.atualizar('C600', '1/2/1:1', 'ZTEGC0000001')
+    conferir('firmware: prévia mostra de e para', previa['de'] == 'V7.0.10P1N24' and previa['para'] == 'V7.0.10P1N34'
+             and previa['linhas'] == ['remote-unit update-and-reboot F601P1N34.bin gpon_olt-1/2/1 1'], str(previa))
+    r = s.atualizar('C600', '1/2/1:1', 'ZTEGC0000001', executar=True)
+    conferir('firmware: atualizado e versão nova lida', r['status'] == 'Success' and r['versao_agora'] == 'V7.0.10P1N34', str(r))
+    conferir('firmware: na versão nova não atualiza de novo', 'já está na versão' in str(erro_de(s.atualizar, 'C600', '1/2/1:1', 'ZTEGC0000001')))
+
+    # ---------- registro ----------
+    entradas = s.registro()['entradas']
+    conferir('registro: mais recente primeiro, com OLT e ação', entradas[0]['olt'] == 'C600' and entradas[0]['acao'].startswith('atualizar')
+             and any(e['acao'].startswith('remover 0/1/8:69') for e in entradas), str(entradas[:2]))
+    # Mês anterior escrito à mão: a busca por período atravessa a virada do mês.
+    (pasta / 'registro' / '2026-10.txt').write_text(
+        '\n===== 31/10/2026 23:50:00 | Huawei | reiniciar 0/1/8:69 HWTC00A0B0C0\nont reset 8 69\n'
+        '\n===== 15/10/2026 10:00:00 | C600 | remover 1/2/1:9 ZTEGC0000009\nno onu 9\n', encoding='utf-8')
+    periodo = s.registro('2026-10-31', '2026-11-01')
+    conferir('registro: período atravessa a virada do mês', [e['acao'] for e in periodo['entradas']] == ['reiniciar 0/1/8:69 HWTC00A0B0C0'],
+             str(periodo))
+    conferir('registro: filtro por OLT e por texto', [e['olt'] for e in s.registro(olt='C600', texto='1/2/1:9')['entradas']] == ['C600'])
+    total = s.registro()['total']
+    pagina2 = s.registro(pagina=2)
+    conferir('registro: 50 por página', s.registro()['paginas'] == max(1, -(-total // 50)) and pagina2['pagina'] == min(2, pagina2['paginas']))
+
+    # ---------- acompanhamento pela janela: segue depois do envio e pode ser encerrado ----------
+    import time
+    from interface.ponte import Ponte
+    p = Ponte(pasta / 'provedor.json')
+    r = p.reiniciar('C300', '1/2/1:5', 'ZTEGC0000005', True)
+    numero = r['ok']['acompanhamento']
+    inicio = time.monotonic()
+    while time.monotonic() - inicio < 20 and not p.acompanhamentos()['ok'][0]['fim']:
+        time.sleep(0.2)
+    item = p.acompanhamentos()['ok'][0]
+    conferir('acompanhamento: comando enviado na hora e a volta da ONU acompanhada à parte',
+             item['id'] == numero and item['fim'] == 'concluido' and 'online' in item['situacao'], str(item))
+    p.dispensar_acompanhamento(numero)
+    c300.offline = True
+    r = p.reiniciar('C300', '1/2/1:1', 'ZTEGC0000001', True)
+    conferir('acompanhamento: ONU fora do ar não é reiniciada', 'não está online' in r.get('erro', ''), str(r))
+    c300.offline = False
+    numero = p.reiniciar('C300', '1/2/1:1', 'ZTEGC0000001', True)['ok']['acompanhamento']
+    p.encerrar_acompanhamento(numero)
+    inicio = time.monotonic()
+    while time.monotonic() - inicio < 10 and not p.acompanhamentos()['ok'][0]['fim']:
+        time.sleep(0.2)
+    conferir('acompanhamento encerrado a pedido', p.acompanhamentos()['ok'][0]['fim'] == 'encerrado', str(p.acompanhamentos()))
+
+    # ---------- tudo o que chegou às OLTs passou pela trava ----------
+    for nome, olt, familia in [('C300', c300, 'zte-c300'), ('C600', c600, 'zte-c600'), ('Huawei', hw, 'huawei-ma5800')]:
+        estranhas = [linha for linha in olt.executadas if not linha_permitida(linha, familia)]
+        conferir(f'{nome}: OLT só recebeu linhas permitidas', not estranhas, str(estranhas))
+
+    # ---------- chave do equipamento trocada no mesmo endereço ----------
     porta = c600.porta
     c600.fechar()
     impostora = OltSimulada('zte', usuario='op6', senha='s6', senha_enable='e6', chave='rsa-nova')
-    import socket as _s
     impostora.sock.close()
-    impostora.sock = _s.socket(); impostora.sock.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
-    impostora.sock.bind(('127.0.0.1', porta)); impostora.sock.listen(5)
-    import threading; threading.Thread(target=impostora._aceitar, daemon=True).start()
-    respostas_digitadas[:] = ['s6', 'e6']
-    relatorio = rodar(pasta, olts, 'C600')
-    conferir('chave trocada: conexão recusada', 'chave do equipamento' in relatorio and not impostora.executadas, relatorio[-300:])
+    impostora.sock = socket.socket()
+    impostora.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    impostora.sock.bind(('127.0.0.1', porta))
+    impostora.sock.listen(5)
+    threading.Thread(target=impostora._aceitar, daemon=True).start()
+    erro = erro_de(s.onu, 'C600', '1/2/1:1')
+    conferir('chave trocada: conexão recusada', 'chave do equipamento' in str(erro) and not impostora.executadas, repr(erro))
 
 print(f'\n{len(falhas)} falha(s)' + (': ' + ', '.join(falhas) if falhas else ''))
 sys.exit(1 if falhas else 0)

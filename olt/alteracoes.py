@@ -6,9 +6,11 @@ serial antes de agir.
 
 import re
 
-from leitura_por_familia import ComandoRecusado, conferir_navegacao
+from .familias import ComandoRecusado, conferir_navegacao
+from .leituras import campo
 
-POSICAO = re.compile(r'(\d{1,2})/(\d{1,2})/(\d{1,2}):(\d{1,3})')
+# 1/2/3:10 e também 1-2-3-10, como outros sistemas mostram a posição.
+POSICAO = re.compile(r'(\d{1,2})[/-](\d{1,2})[/-](\d{1,2})[:-](\d{1,3})')
 SERIAL = r'[A-Za-z0-9]{12}|[0-9A-Fa-f]{16}'
 VLAN = r'\d{1,4}'
 NOME = r'[\w.@-]{1,64}'
@@ -53,7 +55,7 @@ LINHAS_DE_ALTERACAO = {
             rf'tcont \d profile {PERFIL}',
             rf'gemport \d name {PERFIL} unicast tcont \d',
             rf'service-port \d vport \d user-vlan {VLAN} vlan {VLAN}',
-            rf'service {PERFIL} gemport \d cos \d vlan {VLAN}',
+            rf'service {PERFIL} gemport \d( cos \d)? vlan {VLAN}',
             rf'vlan port eth_0/\d mode tag vlan {VLAN}',
             rf'wan-ip \d mode pppoe username {NOME} password \S{{1,64}} vlan-profile {PERFIL} host \d',
             r'security-mng \d state enable( mode (permit|forward))? ingress-type (iphost \d|wan) protocol web',
@@ -211,12 +213,12 @@ def linha_de_atualizacao(familia, posicao, arquivo):
 
 def ler_firmware(saida):
     """Fabricante, modelo e versão ativa (da região marcada Activated: Yes)."""
-    fabricante = _campo(saida, r'(?:Ru|Cpe)VendorName')
-    modelo = _campo(saida, r'(?:Ru|Cpe)Type')
+    fabricante = campo(saida, r'(?:Ru|Cpe)VendorName')
+    modelo = campo(saida, r'(?:Ru|Cpe)Type')
     ativa = ''
     for regiao in re.split(r'^\s*Region \d+\s*$', saida, flags=re.MULTILINE)[1:]:
-        if _campo(regiao, 'Activated').lower() == 'yes':
-            ativa = _campo(regiao, 'Vertag')
+        if campo(regiao, 'Activated').lower() == 'yes':
+            ativa = campo(regiao, 'Vertag')
     return {'fabricante': fabricante, 'modelo': modelo, 'versao': ativa}
 
 
@@ -231,19 +233,14 @@ def consulta_por_serial(familia, serial):
     return f'display ont info by-sn {serial}'
 
 
-def _campo(texto, rotulo):
-    achado = re.search(rf'^\s*{rotulo}\s*:\s*(.*?)\s*$', texto, re.MULTILINE | re.IGNORECASE)
-    return achado.group(1) if achado else ''
-
-
 def ler_estado(familia, saida):
     """Serial, modelo, estado e se está online, a partir da consulta de estado."""
     if familia.startswith('zte'):
-        estado = _campo(saida, 'Phase state')
-        return {'serial': _campo(saida, 'Serial number'), 'modelo': _campo(saida, 'Type'),
+        estado = campo(saida, 'Phase state')
+        return {'serial': campo(saida, 'Serial number'), 'modelo': campo(saida, 'Type'),
                 'estado': estado, 'online': estado.lower() == 'working'}
-    estado = _campo(saida, 'Run state')
-    serial = _campo(saida, 'SN')
+    estado = campo(saida, 'Run state')
+    serial = campo(saida, 'SN')
     return {'serial': serial.split()[0] if serial else '', 'modelo': '',
             'estado': estado, 'online': estado.lower() == 'online'}
 
@@ -254,26 +251,29 @@ def autorizada_em(familia, saida):
     if familia.startswith('zte'):
         achado = re.search(r'gpon[_-]onu[-_](\d+/\d+/\d+:\d+)', saida)
         return achado.group(1) if achado else ''
-    fsp, numero = _campo(saida, 'F/S/P'), _campo(saida, 'ONT-ID')
+    fsp, numero = campo(saida, 'F/S/P'), campo(saida, 'ONT-ID')
     return f'{fsp}:{numero}' if fsp and numero else ''
 
 
-def serial_aparece(saida, serial):
-    alvo = re.sub(r'[^0-9A-Za-z]', '', serial).upper()
-    return alvo in re.sub(r'[^0-9A-Za-z]', '', saida).upper()
+def serial_em_texto(serial):
+    """Forma de 12 caracteres (HWTC00A0B0C0). A Huawei mostra o serial em 16
+    hexadecimais, com os 4 primeiros bytes sendo o fabricante em ASCII."""
+    limpo = re.sub(r'[^0-9A-Za-z]', '', serial).upper()
+    if len(limpo) == 16 and re.fullmatch(r'[0-9A-F]{16}', limpo):
+        fabricante = bytes.fromhex(limpo[:8]).decode('latin-1')
+        if fabricante.isascii() and fabricante.isalnum():
+            return fabricante.upper() + limpo[8:]
+    return limpo
+
+
+def serial_em_hex(serial):
+    """Forma de 16 hexadecimais, que a Huawei usa em sn-auth e na busca por serial."""
+    texto = serial_em_texto(serial)
+    if len(texto) == 12:
+        return texto[:4].encode('ascii').hex().upper() + texto[4:]
+    return texto
 
 
 def mesmo_serial(lido, informado):
-    """Huawei mostra o serial em hexadecimal e com o prefixo em texto entre parênteses."""
-    normalizar = lambda s: re.sub(r'[^0-9A-Za-z]', '', s).upper()
-    lido_normal, informado_normal = normalizar(lido), normalizar(informado)
-    if not lido_normal or not informado_normal:
-        return False
-    if lido_normal == informado_normal:
-        return True
-    if len(lido_normal) == 16 and len(informado_normal) == 12:
-        try:
-            return bytes.fromhex(lido_normal[:8]).decode('ascii') + lido_normal[8:] == informado_normal
-        except (ValueError, UnicodeDecodeError):
-            return False
-    return False
+    lido, informado = serial_em_texto(lido), serial_em_texto(informado)
+    return bool(lido) and lido == informado

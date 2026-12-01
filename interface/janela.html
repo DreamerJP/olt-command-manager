@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OLT Manager</title>
+  <link rel="stylesheet" href="estilo.css">
+</head>
+<body>
+  <aside class="lateral">
+    <div class="nome-programa"><img src="icone.png" alt="" width="18" height="18"><span>OLT Manager</span></div>
+    <nav aria-label="Telas">
+      <button class="item-lateral" data-tela="inicio">Início</button>
+      <button class="item-lateral" data-tela="relatorios">Relatórios</button>
+      <button class="item-lateral" data-tela="lote">Remoção em lote</button>
+      <button class="item-lateral" data-tela="registro">Registro</button>
+    </nav>
+    <div class="secao-lateral">OLTs</div>
+    <div id="lista-olts"></div>
+    <div id="grupo-acompanhamentos" hidden>
+      <div class="secao-lateral">Em acompanhamento</div>
+      <div id="lista-acompanhamentos"></div>
+    </div>
+  </aside>
+
+  <main id="tela" tabindex="-1"></main>
+
+  <div id="fundo-painel" class="fundo-painel" hidden></div>
+  <aside id="painel" class="painel" role="dialog" aria-modal="false" hidden></aside>
+
+  <dialog id="pedir-senha">
+    <form method="dialog" id="form-senha">
+      <h2 id="senha-titulo"></h2>
+      <p class="legenda" id="senha-texto"></p>
+      <label class="campo"><span>Senha de acesso</span><input type="password" name="senha" autocomplete="off" required></label>
+      <label class="campo"><span>Senha do modo privilegiado</span><input type="password" name="privilegiada" autocomplete="off">
+        <span class="legenda">Somente para OLT que pede senha no enable.</span></label>
+      <p class="critico" id="senha-erro" hidden></p>
+      <div class="rodape">
+        <button type="submit" class="botao-destaque" id="senha-guardar">Conferir e guardar</button>
+        <button type="button" class="botao" id="senha-cancelar">Cancelar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
