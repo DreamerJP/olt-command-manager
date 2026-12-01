@@ -14,7 +14,7 @@ VLANS_DE_SERVICO_FIXO = {770, 4030}
 
 def campo(texto, rotulo):
     """Valor de uma linha "rótulo : valor" da resposta da OLT."""
-    achado = re.search(rf'^\s*{rotulo}\s*:\s*(.*?)\s*$', texto, re.MULTILINE | re.IGNORECASE)
+    achado = re.search(rf'^[ \t]*{rotulo}[ \t]*:[ \t]*(.*?)[ \t]*$', texto, re.MULTILINE | re.IGNORECASE)
     return achado.group(1) if achado else ''
 
 
@@ -286,7 +286,7 @@ def optica_huawei(saida):
 
 def porta_huawei(saida):
     def valor(rotulo):
-        achado = re.search(rf'^\s*{rotulo}\s+(.+?)\s*$', saida, re.MULTILINE | re.IGNORECASE)
+        achado = re.search(rf'^[ \t]*{rotulo}[ \t]+(\S.*?)[ \t]*$', saida, re.MULTILINE | re.IGNORECASE)
         return achado.group(1) if achado else ''
     estado = valor('Port state')
     return {'ativa': estado.lower() == 'online' if estado else None, 'tx': _numero(valor(r'TX power\(dBm\)')),

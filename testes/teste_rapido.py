@@ -131,6 +131,11 @@ Activated     : Yes'''
 conferir('firmware: versão ativa é a da região ativa', alteracoes.ler_firmware(FIRMWARE) ==
          {'fabricante': 'HWTC', 'modelo': 'F10-G10-NWV1.0', 'versao': '1.6.0'})
 
+conferir('firmware: campo vazio não puxa a linha de baixo', alteracoes.ler_firmware(
+    'RuVendorName :\nRuType       : F601\n') == {'fabricante': '', 'modelo': 'F601', 'versao': ''})
+porta = leituras.porta_huawei('  Port state                   Online\n  Last down cause              \n  Last up time                 -\n')
+conferir('porta Huawei: campo vazio não puxa a linha de baixo', porta['ativa'] and porta['causa'] == '', str(porta))
+
 # ---------- roteiros ----------
 perfil = {'nome': 'PONTE', 'familia': 'zte-c600', 'linhas': ['configure terminal', 'interface gpon_olt-{pon}',
           'onu {numero} type {tipo} sn {serial}', 'exit;', 'name {nome}']}
@@ -189,10 +194,12 @@ estado = alteracoes.ler_estado('zte-c600', '  Type:                 F601\n  Phas
 conferir('estado ZTE', estado == {'serial': 'FHTT0000A001', 'modelo': 'F601', 'estado': 'working', 'online': True}, str(estado))
 estado = alteracoes.ler_estado('huawei-ma5800', '  Run state               : offline\n  SN                      : 4857544300A0B0C0 (HWTC-00A0B0C0)\n')
 conferir('estado Huawei', estado['serial'] == '4857544300A0B0C0' and not estado['online'], str(estado))
-conferir('busca por serial ZTE devolve a posição', alteracoes.autorizada_em('zte-c600', 'SearchResult\n-----\ngpon_onu-1/1/1:2\nZXAN#') == '1/1/1:2')
-conferir('busca por serial ZTE sem resultado', alteracoes.autorizada_em('zte-c300', '%Code 32310-GPONSRV : No related information to show.') == '')
-conferir('busca por serial Huawei', alteracoes.autorizada_em('huawei-ma5800', '  F/S/P                   : 0/1/8\n  ONT-ID                  : 69\n') == '0/1/8:69')
-conferir('busca por serial Huawei sem resultado', alteracoes.autorizada_em('huawei-ma5800', '  Failure: The required ONT does not exist') == '')
+conferir('busca por serial ZTE devolve todas as posições', alteracoes.posicoes_do_serial(
+    'zte-c600', 'SearchResult\n-----\ngpon_onu-1/1/9:14\ngpon_onu-1/3/1:32\nZXAN#') == ['1/1/9:14', '1/3/1:32'])
+conferir('busca por serial ZTE sem resultado', alteracoes.posicoes_do_serial('zte-c300', '%Code 32310-GPONSRV : No related information to show.') == [])
+conferir('busca por serial Huawei', alteracoes.posicoes_do_serial(
+    'huawei-ma5800', '  F/S/P                   : 0/1/8\n  ONT-ID                  : 69\n') == ['0/1/8:69'])
+conferir('busca por serial Huawei sem resultado', alteracoes.posicoes_do_serial('huawei-ma5800', '  Failure: The required ONT does not exist') == [])
 
 CARD_C300 = '''Rack Shelf Slot CfgType RealType Port    HardVer SoftVer         Status
 -------------------------------------------------------------------------------

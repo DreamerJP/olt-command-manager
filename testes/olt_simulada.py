@@ -298,7 +298,7 @@ class _Shell:
         achado = re.fullmatch(r'show gpon onu by sn (\S+)', linha)
         if achado:
             chaves = [k for k, o in olt.onus.items() if o['serial'] == achado.group(1)]
-            self.escrever(f'SearchResult\n-----\ngpon_onu-{chaves[0]}\n' if chaves else '%Code 32310: No related information to show.\n')
+            self.escrever('SearchResult\n-----\n' + ''.join(f'gpon_onu-{c}\n' for c in chaves) if chaves else '%Code 32310: No related information to show.\n')
             return
         achado = re.fullmatch(r'show gpon onu detail-info gpon(?:_onu-|-onu_)(\S+)', linha)
         if achado:

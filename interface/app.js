@@ -19,7 +19,6 @@ const estado = {
   busca: null,
   relatorio: null,
   pon: null,
-  lote: [],
   registro: null,
   acompanhamentos: [],
 };
@@ -59,12 +58,16 @@ function estadoLegivel(fase) {
   return texto;
 }
 
+function ultimaQueda(copia) {
+  if (copia.ultima_queda || estadoLegivel(copia.estado) === 'online') return esc(copia.ultima_queda);
+  return '<span class="fraco">sem registro na OLT</span>';
+}
+
 function normalizarPosicao(texto) {
   const [, a, b, c, n] = String(texto).trim().match(POSICAO) || [];
   return a ? `${a}/${b}/${c}:${n}` : String(texto).trim();
 }
 
-// Serial e MAC vão para outros sistemas (IXC); o botão copia o texto exato mostrado.
 function copiavel(texto) {
   return `${esc(texto)}<button type="button" class="copiar" data-copiar="${esc(texto)}">Copiar</button>`;
 }
@@ -342,6 +345,7 @@ async function painelOnu(nomeOlt, posicao) {
         </div>
         <div id="acao" class="secao"></div>
       </section>
+      <section class="secao" id="outras-posicoes">${progresso('Procurando o serial nas OLTs')}</section>
       ${d.quedas?.length ? `<section class="secao"><h3>Entradas e quedas</h3><div class="cartao"><table>
         <thead><tr><th>Entrou</th><th>Saiu</th><th>Causa</th></tr></thead><tbody>${d.quedas.map(q => `
         <tr><td>${esc(q.entrou) || '<span class="fraco">sem registro</span>'}</td>
@@ -354,7 +358,93 @@ async function painelOnu(nomeOlt, posicao) {
   $('[data-fechar]', painel).onclick = fecharPainel;
   $('[data-pon]', painel).onclick = () => { fecharPainel(); abrirPon(d.olt, pon); };
   $$('[data-acao]', painel).forEach(b => b.onclick = () => prepararAcao(b.dataset.acao, d));
+  procurarOutrasPosicoes(d);
 }
+
+async function procurarOutrasPosicoes(d) {
+  const area = $('#outras-posicoes');
+  const r = await api('posicoes', d.serial);
+  if (!area.isConnected) return;
+  if (r.erro) { area.innerHTML = mensagem(`Busca do serial nas OLTs: ${r.erro}`, true); return; }
+  const falhas = r.ok.falhas.map(f => mensagem(`${f.olt}: ${f.erro}`, true)).join('');
+  const copias = r.ok.achadas.map(c => ({ ...c, marcada: c.remover, esta: c.olt === d.olt && c.posicao === d.posicao, resultado: '' }));
+  if (!copias.some(c => !c.esta)) { area.innerHTML = falhas; area.hidden = !falhas; return; }
+  area.innerHTML = `<h3>Outras posições deste serial</h3>
+    <div class="cartao rolagem"><table><thead><tr><th class="selecao"><input type="checkbox" data-todas aria-label="Selecionar todas"></th>
+      <th>OLT</th><th>Posição</th><th>Estado</th><th>Última queda</th><th>Resultado</th></tr></thead><tbody></tbody></table></div>
+    <div class="barra centro"><button class="botao" data-remover-copias>Remover selecionadas</button>
+      <span class="legenda" data-contagem></span></div>
+    <div class="secao" data-previa></div>${falhas}`;
+  const previa = $('[data-previa]', area);
+  let ocupado = false;
+  const restantes = () => copias.filter(c => c.resultado !== 'removida');
+  const desenhar = () => {
+    $('tbody', area).innerHTML = copias.map((c, i) => `
+      <tr class="${c.resultado === 'removida' ? 'removida' : ''}">
+      <td class="selecao"><input type="checkbox" data-i="${i}" ${c.marcada ? 'checked' : ''}
+        ${ocupado || c.resultado === 'removida' ? 'disabled' : ''} aria-label="Selecionar ${esc(c.posicao)}"></td>
+      <td>${esc(c.olt)}</td><td><span class="mono">${esc(c.posicao)}</span>${c.esta ? ' <span class="legenda">esta</span>' : ''}</td>
+      <td>${esc(estadoLegivel(c.estado))}</td><td>${ultimaQueda(c)}</td>
+      <td class="quebra ${c.erro ? 'critico' : ''}">${esc(c.resultado)}</td></tr>`).join('');
+    const n = copias.filter(c => c.marcada).length;
+    $('[data-contagem]', area).textContent = `${n} ${n === 1 ? 'selecionada' : 'selecionadas'}; até ${LIMITE_DO_LOTE} por vez`;
+    $('[data-remover-copias]', area).disabled = ocupado || !n;
+    const todas = $('[data-todas]', area);
+    todas.disabled = ocupado || !restantes().length;
+    todas.checked = !!restantes().length && restantes().every(c => c.marcada);
+    $$('[data-i]', area).forEach(caixa => caixa.onchange = () => { copias[caixa.dataset.i].marcada = caixa.checked; desenhar(); });
+  };
+  const liberar = () => { ocupado = false; previa.innerHTML = ''; desenhar(); };
+  const anotar = resultados => resultados.forEach(res => {
+    const copia = copias.find(c => c.olt === res.olt && c.posicao === res.posicao);
+    Object.assign(copia, { resultado: res.erro || (res.removida ? 'removida' : ''), erro: !!res.erro, marcada: !res.erro && !res.removida });
+  });
+  const semResultado = lista => lista.map(({ olt, posicao, serial }) => ({ olt, posicao, serial }));
+  $('[data-todas]', area).onchange = evento => { restantes().forEach(c => { c.marcada = evento.target.checked; }); desenhar(); };
+  $('[data-remover-copias]', area).onclick = async () => {
+    const itens = semResultado(copias.filter(c => c.marcada).slice(0, LIMITE_DO_LOTE));
+    ocupado = true;
+    desenhar();
+    previa.innerHTML = progresso(`Conferindo ${quantasOnus(itens.length)}`);
+    const conferidas = await api('remover_lote', itens, false);
+    if (conferidas.erro) { liberar(); previa.innerHTML = mensagem(conferidas.erro, true); return; }
+    anotar(conferidas.ok);
+    const prontas = conferidas.ok.filter(i => !i.erro);
+    if (!prontas.length) { liberar(); return; }
+    desenhar();
+    previa.innerHTML = `<pre class="comandos">${esc(prontas.map(i => `# ${i.olt} ${i.posicao} ${i.serial}\n${i.linhas.join('\n')}`).join('\n\n'))}</pre>
+      <div class="barra"><button class="botao-destaque" data-confirmar-copias>Remover ${quantasOnus(prontas.length)} agora</button>
+      <button class="botao" data-desistir-copias>Cancelar</button></div>`;
+    $('[data-desistir-copias]', previa).onclick = liberar;
+    $('[data-confirmar-copias]', previa).onclick = async () => {
+      previa.innerHTML = progresso('Removendo');
+      const fim = await api('remover_lote', semResultado(prontas), true);
+      if (fim.erro) { liberar(); previa.innerHTML = mensagem(fim.erro, true); return; }
+      anotar(fim.ok);
+      estado.esperando = null;
+      fim.ok.filter(i => i.removida).forEach(i => AO_REMOVER.forEach(funcao => funcao(i.olt, i.posicao)));
+      if (!area.isConnected) return;
+      if (copias.some(c => c.esta && c.resultado === 'removida')) $$('#botoes-acao button').forEach(b => { b.disabled = true; });
+      liberar();
+    };
+  };
+  anotarRemocaoNoPainel = (olt, posicao) => {
+    const copia = copias.find(c => c.olt === olt && c.posicao === posicao);
+    if (!copia || !area.isConnected) return;
+    Object.assign(copia, { resultado: 'removida', erro: false, marcada: false });
+    desenhar();
+  };
+  desenhar();
+}
+
+let anotarRemocaoNoPainel = () => {};
+AO_REMOVER.push((olt, posicao) => anotarRemocaoNoPainel(olt, posicao));
+AO_REMOVER.push((olt, posicao) => {
+  const achadas = estado.busca?.resposta?.ok?.achadas;
+  if (!achadas) return;
+  estado.busca.resposta.ok.achadas = achadas.filter(a => a.olt !== olt || a.posicao !== posicao);
+  if (estado.telaAtual === 'inicio') desenharBusca();
+});
 
 // ---------- PON ----------
 
@@ -460,7 +550,7 @@ async function prepararAcao(acao, d) {
     <pre class="comandos">${esc(previa.ok.linhas.join('\n'))}</pre>
     <div class="barra"><button class="botao-destaque" id="confirmar">${ACOES[acao].confirmar}</button>
     <button class="botao" id="desistir">Cancelar</button></div>`;
-  $('#desistir').onclick = () => { area.innerHTML = ''; travar(false); };
+  $('#desistir', area).onclick = () => { area.innerHTML = ''; travar(false); };
   $('#confirmar').onclick = async () => {
     area.innerHTML = progresso(ACOES[acao].enviando);
     const r = await api(acao, d.olt, d.posicao, d.serial, true);
@@ -593,10 +683,10 @@ async function painelAutorizar(item) {
 // serial é registro antigo, que pode ser removido dali mesmo.
 async function procurarRegistrosAntigos(item, bloquear) {
   const area = $('#ja-gravado');
-  const r = await api('buscar', item.serial);
+  const r = await api('posicoes', item.serial);
   if (!area.isConnected) return;
-  if (r.erro || r.cancelado) {
-    area.innerHTML = mensagem(`Busca do serial nas OLTs: ${r.erro || 'cancelada'}`, true);
+  if (r.erro) {
+    area.innerHTML = mensagem(`Busca do serial nas OLTs: ${r.erro}`, true);
     bloquear(false);
     return;
   }
@@ -609,12 +699,12 @@ async function procurarRegistrosAntigos(item, bloquear) {
     area.innerHTML = (achadas.length ? `<h3>Serial já gravado</h3>
       <p class="legenda">Registros antigos do mesmo serial; a ONU está esperando autorização em ${esc(item.olt)}, PON ${esc(item.pon)}.
         ${pendenteNaOlt ? 'Autorização bloqueada enquanto houver registro nesta OLT.' : ''}</p>
-      <div class="cartao"><table><thead><tr><th>OLT</th><th>Posição</th><th>Resultado</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
+      <div class="cartao"><table><thead><tr><th>OLT</th><th>Posição</th><th>Estado</th><th>Resultado</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
         <tr class="${a.situacao === 'removida' ? 'removida' : ''}"><td>${esc(a.olt)}</td>
-        <td class="mono">${esc(a.posicao)}</td>
+        <td class="mono">${esc(a.posicao)}</td><td>${esc(estadoLegivel(a.estado))}</td>
         <td class="quebra ${a.erro ? 'critico' : ''}">${esc(a.situacao)}</td>
         <td class="acao">${a.situacao === 'removida' ? '' : `<button class="botao" data-remover="${i}">Remover</button>`}</td></tr>
-        ${a.previa ? `<tr class="linha-detalhe"><td colspan="4"><pre class="comandos">${esc(a.previa.join('\n'))}</pre>
+        ${a.previa ? `<tr class="linha-detalhe"><td colspan="5"><pre class="comandos">${esc(a.previa.join('\n'))}</pre>
           <div class="barra" style="margin-top:8px"><button class="botao-destaque" data-confirmar="${i}">Remover agora</button>
           <button class="botao" data-desistir="${i}">Cancelar</button></div></td></tr>` : ''}`).join('')}
       </tbody></table></div>` : '') + falhas.map(f => mensagem(`${f.olt}: ${f.erro}`, true)).join('');
@@ -700,8 +790,9 @@ function desenharBusca() {
   if (r.erro) { destino.innerHTML = mensagem(r.erro, true); return; }
   const { achadas, falhas } = r.ok;
   destino.innerHTML = (achadas.length ? `<div class="cartao"><table>
-      <thead><tr><th>OLT</th><th>Posição</th><th>Serial</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
+      <thead><tr><th>OLT</th><th>Posição</th><th>Serial</th><th>Estado</th><th>Última queda</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
       <tr><td>${esc(a.olt)}</td><td class="mono">${esc(a.posicao)}</td><td class="mono">${copiavel(a.serial)}</td>
+      <td>${esc(estadoLegivel(a.estado))}</td><td>${ultimaQueda(a)}</td>
       <td class="acao"><button class="botao-sutil" data-i="${i}">Detalhes</button></td></tr>`).join('')}</tbody></table></div>`
     : mensagem(`${b.serial}: não autorizado nas OLTs lidas.`))
     + falhas.map(f => mensagem(`${f.olt}: ${f.erro}`, true)).join('');
@@ -792,8 +883,9 @@ async function gerarRelatorio(tipo, nomeOlt, dias) {
   const relatorio = estado.relatorio;
   relatorio.lendo = false;
   if (r.ok) {
-    relatorio.dados = r.ok;
-    relatorio.marcadas = new Set(tipo === 'repetidas' ? r.ok.flatMap(g => g.copias.filter(c => c.remover).map(c => c.posicao)) : []);
+    relatorio.parcial = r.ok.parcial;
+    relatorio.dados = { repetidas: r.ok.grupos, ocupacao: r.ok.pons, paradas: r.ok }[tipo];
+    relatorio.marcadas = new Set(tipo === 'repetidas' ? r.ok.grupos.flatMap(g => g.copias.filter(c => c.remover).map(c => c.posicao)) : []);
     relatorio.removidas = new Set();
     relatorio.erros = {};
     relatorio.filtro = '';
@@ -818,9 +910,13 @@ function linhasDoRelatorio() {
 function desenharRelatorio() {
   const rel = estado.relatorio;
   const destino = $('#relatorio');
+  if (rel.parcial) {
+    $('#relatorio-estado').innerHTML = mensagem(
+      `Relatório parcial: ${rel.parcial.lidas} de ${rel.parcial.total} ${rel.parcial.assunto} lidas.`);
+  }
   if (rel.tipo === 'ocupacao') {
     destino.innerHTML = `<div class="cabecalho-secao"><h2>${esc(RELATORIOS.ocupacao)}, ${esc(rel.olt)}</h2>
-        <span class="legenda">${rel.dados.length} PONs com ONU</span></div>
+        <span class="legenda">${rel.dados.length} ${rel.dados.length === 1 ? 'PON' : 'PONs'} com ONU</span></div>
       <div class="cartao rolagem"><table><thead><tr><th>PON</th><th>ONUs</th><th>Ocupação</th></tr></thead><tbody>${rel.dados.map(p => `
         <tr><td><button class="link mono" data-pon="${esc(p.pon)}">${esc(p.pon)}</button></td><td>${p.ocupadas} de ${p.limite}</td>
         <td><div class="medidor ${p.ocupadas / p.limite > .9 ? 'alto' : ''}"><span style="width:${p.ocupadas / p.limite * 100}%"></span></div></td></tr>`).join('')}
@@ -829,8 +925,8 @@ function desenharRelatorio() {
     return;
   }
   const repetidas = rel.tipo === 'repetidas';
-  const total = repetidas ? `${rel.dados.length} seriais, ${rel.dados.reduce((n, g) => n + g.copias.length, 0)} cópias`
-    : `${rel.dados.onus.length} ONUs`;
+  const total = repetidas ? `${rel.dados.length} ${rel.dados.length === 1 ? 'serial' : 'seriais'}, ${rel.dados.reduce((n, g) => n + g.copias.length, 0)} cópias`
+    : quantasOnus(rel.dados.onus.length);
   destino.innerHTML = `
     <div class="cabecalho-secao">
       <div><h2>${esc(RELATORIOS[rel.tipo])}, ${esc(rel.olt)}</h2><span class="legenda">${total}</span></div>
@@ -906,7 +1002,7 @@ async function removerMarcadas() {
   area.innerHTML = `<pre class="comandos">${esc(prontas.map(i => `# ${i.posicao} ${i.serial}\n${i.linhas.join('\n')}`).join('\n\n'))}</pre>
     <div class="barra"><button class="botao-destaque" id="remover-agora">Remover ${quantasOnus(prontas.length)} agora</button>
     <button class="botao" id="desistir">Cancelar</button></div>`;
-  $('#desistir').onclick = () => { area.innerHTML = ''; contarMarcadas(); };
+  $('#desistir', area).onclick = () => { area.innerHTML = ''; contarMarcadas(); };
   $('#remover-agora').onclick = async () => {
     area.innerHTML = progresso('Removendo');
     const fim = await api('remover_lote', prontas.map(({ olt, posicao, serial }) => ({ olt, posicao, serial })), true);
@@ -929,83 +1025,6 @@ AO_REMOVER.push((nomeOlt, posicao) => {
     if (estado.telaAtual === 'relatorios') desenharLinhasDoRelatorio();
   }
 });
-
-// ---------- remoção em lote ----------
-
-TELAS.lote = function () {
-  const comAcoes = oltsComAcoes();
-  if (!estado.lote.length) estado.lote = [{ olt: comAcoes[0]?.nome || '', posicao: '', serial: '' }];
-  tela.innerHTML = `
-    <div class="pagina">
-      <h1>Remoção em lote</h1>
-      <div class="cartao"><table>
-        <thead><tr><th>OLT</th><th>Posição</th><th>Serial</th><th>Resultado</th><th class="acao"></th></tr></thead>
-        <tbody id="linhas-lote"></tbody></table></div>
-      <div class="barra centro">
-        <button class="botao" id="adicionar">Adicionar linha</button>
-        <button class="botao-destaque" id="conferir-lote">Conferir comandos</button>
-        <span class="legenda" id="contagem"></span>
-      </div>
-      <div id="lote-previa" class="secao"></div>
-    </div>`;
-  const prontos = () => estado.lote.filter(i => i.olt && POSICAO.test(i.posicao) && SERIAL.test(i.serial.replace(/-/g, '')));
-  const atualizar = () => {
-    $('#contagem').textContent = `${prontos().length} de ${LIMITE_DO_LOTE}`;
-    $('#adicionar').disabled = estado.lote.length >= LIMITE_DO_LOTE;
-    $('#conferir-lote').disabled = !prontos().length;
-  };
-  const desenhar = () => {
-    $('#linhas-lote').innerHTML = estado.lote.map((item, i) => `
-      <tr><td><select data-i="${i}" data-campo="olt">${opcoesDeOlt(comAcoes, item.olt)}</select></td>
-      <td><input class="largura-media mono" data-i="${i}" data-campo="posicao" value="${esc(item.posicao)}" spellcheck="false"></td>
-      <td><input class="largura-serial mono" data-i="${i}" data-campo="serial" value="${esc(item.serial)}" spellcheck="false"></td>
-      <td class="quebra">${item.resultado ? (item.erro ? `<span class="critico">${esc(item.resultado)}</span>` : esc(item.resultado)) : ''}</td>
-      <td class="acao"><button class="botao-sutil" data-tirar="${i}">Tirar</button></td></tr>`).join('');
-    $$('[data-campo]', $('#linhas-lote')).forEach(campo => campo.oninput = () => {
-      Object.assign(estado.lote[campo.dataset.i], { [campo.dataset.campo]: campo.value.trim(), resultado: '', erro: false });
-      $('#lote-previa').innerHTML = '';
-      atualizar();
-    });
-    $$('[data-tirar]').forEach(b => b.onclick = () => { estado.lote.splice(Number(b.dataset.tirar), 1); desenhar(); });
-    atualizar();
-  };
-  $('#adicionar').onclick = () => {
-    estado.lote.push({ olt: estado.lote.at(-1)?.olt || comAcoes[0]?.nome || '', posicao: '', serial: '' });
-    desenhar();
-  };
-  $('#conferir-lote').onclick = async () => {
-    estado.lote.forEach(i => { i.posicao = normalizarPosicao(i.posicao); });
-    desenhar();
-    const itens = prontos().map(({ olt, posicao, serial }) => ({ olt, posicao, serial }));
-    const area = $('#lote-previa');
-    area.innerHTML = progresso('Conferindo cada ONU');
-    const r = await api('remover_lote', itens, false);
-    if (r.erro) { area.innerHTML = mensagem(r.erro, true); return; }
-    r.ok.forEach(res => {
-      const item = estado.lote.find(i => i.olt === res.olt && i.posicao === res.posicao);
-      Object.assign(item, { resultado: res.erro || 'conferida', erro: !!res.erro });
-    });
-    desenhar();
-    const prontas = r.ok.filter(i => !i.erro);
-    area.innerHTML = prontas.length ? `<pre class="comandos">${esc(prontas.map(i => `# ${i.olt} ${i.posicao} ${i.serial}\n${i.linhas.join('\n')}`).join('\n\n'))}</pre>
-      <div class="barra"><button class="botao-destaque" id="remover-lote">Remover ${quantasOnus(prontas.length)} agora</button></div>` : '';
-    if (!prontas.length) return;
-    $('#remover-lote').onclick = async () => {
-      area.innerHTML = progresso('Removendo');
-      const fim = await api('remover_lote', prontas.map(({ olt, posicao, serial }) => ({ olt, posicao, serial })), true);
-      if (fim.erro) { area.innerHTML = mensagem(fim.erro, true); return; }
-      fim.ok.forEach(res => {
-        const item = estado.lote.find(i => i.olt === res.olt && i.posicao === res.posicao);
-        Object.assign(item, { resultado: res.erro || 'removida', erro: !!res.erro });
-        if (!res.erro) AO_REMOVER.forEach(f => f(res.olt, res.posicao));
-      });
-      estado.esperando = null;
-      area.innerHTML = '';
-      if (estado.telaAtual === 'lote') desenhar();
-    };
-  };
-  desenhar();
-};
 
 // ---------- registro ----------
 

@@ -221,7 +221,7 @@ tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover td { background: var(--sutil-forte); }
 td.acao, th.acao { width: 1%; text-align: right; }
 td.selecao, th.selecao { width: 1%; padding-right: 0; }
-td.selecao input { display: block; }
+td.selecao input, th.selecao input { display: block; }
 td .link { line-height: 20px; }
 td.quebra { white-space: normal; }
 tr.dentro td { border-bottom-color: transparent; }

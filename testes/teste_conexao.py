@@ -174,6 +174,18 @@ with tempfile.TemporaryDirectory() as tmp:
     conferir('busca por serial ZTE', sorted((a['olt'], a['posicao']) for a in achadas) == [('C300', '1/2/1:5'), ('C600', '1/2/1:5')], str(achadas))
     achadas = s.buscar('HWTC-00A0B0C0')['achadas']
     conferir('busca por serial Huawei digitado em texto', [(a['olt'], a['posicao']) for a in achadas] == [('Huawei', '0/1/8:69')], str(achadas))
+    achadas = s.buscar('ZTEGC0000001')['achadas']
+    conferir('busca de serial repetido: todas as posições; com duas online nada vem marcado',
+             [(a['olt'], a['posicao'], a['estado'], a['remover']) for a in achadas] == [
+                 ('C300', '1/2/1:1', 'working', False), ('C300', '1/2/2:3', 'OffLine', False),
+                 ('C600', '1/2/1:1', 'working', False), ('C600', '1/2/2:3', 'OffLine', False)], str(achadas))
+    guardada = c300.onus.pop('1/2/1:1')
+    achadas = s.buscar('ZTEGC0000001')['achadas']
+    conferir('busca de serial repetido: com uma online, as outras vêm marcadas em qualquer OLT',
+             [(a['olt'], a['posicao'], a['remover']) for a in achadas] == [
+                 ('C300', '1/2/2:3', True), ('C600', '1/2/1:1', False), ('C600', '1/2/2:3', True)]
+             and achadas[0]['ultima_queda'] == '2026-10-01 08:00:00', str(achadas))
+    c300.onus['1/2/1:1'] = guardada
     conferir('busca com serial curto recusada', isinstance(erro_de(s.buscar, 'ZTEG1'), ErroDaAcao))
 
     # ---------- detalhes da ONU ----------
@@ -214,15 +226,44 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # ---------- relatórios ----------
     repetidas = s.repetidas('C600')
-    conferir('repetidos: a cópia online fica e a fora do ar vem marcada para remover', repetidas == [
+    conferir('repetidos: a cópia online fica e a fora do ar vem marcada para remover', repetidas == {'parcial': None, 'grupos': [
         {'serial': 'ZTEGC0000001', 'situacao': 'uma online', 'copias': [
             {'posicao': '1/2/1:1', 'estado': 'working', 'remover': False, 'ultima_queda': ''},
-            {'posicao': '1/2/2:3', 'estado': 'OffLine', 'remover': True, 'ultima_queda': ''}]}], str(repetidas))
+            {'posicao': '1/2/2:3', 'estado': 'OffLine', 'remover': True, 'ultima_queda': ''}]}]}, str(repetidas))
     paradas = s.paradas('C600', 30)
     conferir('relatório de fora do ar há mais de 30 dias', [(o['posicao'], o['ultima_queda']) for o in paradas['onus']]
              == [('1/2/2:3', '2026-10-01 08:00:00')], str(paradas['onus']))
-    conferir('ocupação das PONs', paradas['ocupacao'] == [{'pon': '1/2/1', 'ocupadas': 2, 'limite': 128},
-                                                          {'pon': '1/2/2', 'ocupadas': 1, 'limite': 128}], str(paradas['ocupacao']))
+    ocupacao = s.ocupacao('C600')
+    conferir('ocupação das PONs', ocupacao == {'parcial': None, 'pons': [
+        {'pon': '1/2/1', 'ocupadas': 2, 'limite': 128}, {'pon': '1/2/2', 'ocupadas': 1, 'limite': 128}]}, str(ocupacao))
+
+    def cancelar_ao_ver(trecho):
+        """(avisar, parar) que cancelam assim que o progresso mostra o trecho."""
+        vistos = []
+        return vistos.append, lambda: any(trecho in v['texto'] for v in vistos)
+
+    parcial = {'assunto': 'PONs', 'lidas': 1, 'total': 2}
+    ocupacao = s.ocupacao('C600', *cancelar_ao_ver('PON 1/2/1'))
+    conferir('ocupação cancelada mostra as PONs já lidas', ocupacao == {
+        'parcial': parcial, 'pons': [{'pon': '1/2/1', 'ocupadas': 2, 'limite': 128}]}, str(ocupacao))
+    c600.onus['1/2/1:9'] = {'serial': 'ZTEGC0000005', 'vlan': 201, 'nome': '', 'fora': True}
+    repetidas = s.repetidas('C600', *cancelar_ao_ver('PON 1/2/1'))
+    conferir('repetidos cancelado: mostra o que leu e não marca nada', repetidas['parcial'] == parcial
+             and [g['serial'] for g in repetidas['grupos']] == ['ZTEGC0000005']
+             and not any(c['remover'] for g in repetidas['grupos'] for c in g['copias']), str(repetidas))
+    c600.onus['1/2/1:8'] = {'serial': 'ZTEGC0000008', 'vlan': 201, 'nome': '', 'fora': True}
+    paradas = s.paradas('C600', 30, *cancelar_ao_ver('última queda de 1/2/1:9'))
+    conferir('fora do ar cancelado: só as ONUs com a queda já lida', [o['posicao'] for o in paradas['onus']] == ['1/2/1:9']
+             and paradas['parcial'] == {'assunto': 'PONs', 'lidas': 0, 'total': 2}, str(paradas))
+    c600.onus['1/2/2:8'] = {'serial': 'ZTEGC0000008', 'vlan': 201, 'nome': '', 'fora': True}
+    repetidas = s.repetidas('C600', *cancelar_ao_ver('última queda de 1/2/1:8'))
+    quedas = {c['posicao']: c['ultima_queda'] for g in repetidas['grupos'] for c in g['copias']}
+    conferir('repetidos cancelado nas últimas quedas: todas as PONs lidas, marcação mantida',
+             repetidas['parcial'] == {'assunto': 'últimas quedas', 'lidas': 1, 'total': 2}
+             and quedas['1/2/1:8'] and not quedas['1/2/2:8']
+             and any(c['remover'] for g in repetidas['grupos'] for c in g['copias']), str(repetidas))
+    for posicao in ('1/2/1:8', '1/2/1:9', '1/2/2:8'):
+        del c600.onus[posicao]
     conferir('relatório só para ZTE', isinstance(erro_de(s.repetidas, 'Huawei'), ErroDaAcao))
     conferir('relatório cancelado para antes da primeira PON',
              isinstance(erro_de(s.repetidas, 'C600', parar=lambda: True), servico.Cancelado))

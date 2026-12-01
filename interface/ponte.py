@@ -90,6 +90,9 @@ class Ponte:
         self._cancelar.clear()
         return self._chamar(self._servico.buscar, serial, parar=self._cancelar.is_set)
 
+    def posicoes(self, serial):
+        return self._chamar(self._servico.buscar, serial)
+
     def onu(self, olt, posicao):
         return self._chamar(self._servico.onu, olt, posicao)
 
@@ -187,7 +190,7 @@ class Ponte:
         return self._longa(self._servico.paradas, olt, dias)
 
     def ocupacao(self, olt):
-        return self._longa(lambda **kw: self._servico.varrer(olt, **kw)['ocupacao'])
+        return self._longa(self._servico.ocupacao, olt)
 
     def registro(self, de='', ate='', olt='', texto='', pagina=1):
         return self._chamar(self._servico.registro, de, ate, olt, texto, pagina)

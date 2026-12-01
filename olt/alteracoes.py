@@ -245,14 +245,13 @@ def ler_estado(familia, saida):
             'estado': estado, 'online': estado.lower() == 'online'}
 
 
-def autorizada_em(familia, saida):
-    """Posição onde a busca por serial achou a ONU, ou vazio. A ZTE responde
-    com a interface da ONU e não repete o serial."""
+def posicoes_do_serial(familia, saida):
+    """Posições que a busca por serial achou. A ZTE lista uma interface de ONU por
+    posição e não repete o serial."""
     if familia.startswith('zte'):
-        achado = re.search(r'gpon[_-]onu[-_](\d+/\d+/\d+:\d+)', saida)
-        return achado.group(1) if achado else ''
-    fsp, numero = campo(saida, 'F/S/P'), campo(saida, 'ONT-ID')
-    return f'{fsp}:{numero}' if fsp and numero else ''
+        return list(dict.fromkeys(re.findall(r'gpon[_-]onu[-_](\d+/\d+/\d+:\d+)', saida)))
+    return [f'{fsp}:{numero}' for fsp, numero in
+            re.findall(r'F/S/P\s*:\s*(\d+/\d+/\d+).*?ONT-ID\s*:\s*(\d+)', saida, re.DOTALL)]
 
 
 def serial_em_texto(serial):
