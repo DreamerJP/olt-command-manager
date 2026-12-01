@@ -333,11 +333,12 @@ class _Shell:
         achado = re.fullmatch(r'show service-port interface (?:vport-(\S+)\.(\d+):1|gpon-olt_(\S+))', linha)
         if achado:
             if achado.group(3):
-                onus = [o for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == achado.group(3)]
+                onus = [(k, o) for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == achado.group(3)]
             else:
-                onus = [olt.onus[f'{achado.group(1)}:{achado.group(2)}']] if f'{achado.group(1)}:{achado.group(2)}' in olt.onus else []
+                chave = f'{achado.group(1)}:{achado.group(2)}'
+                onus = [(chave, olt.onus[chave])] if chave in olt.onus else []
             self.escrever('ServicePortID  VportName   UserVlan  BeginVid  EndVid  Status\n'
-                          + ''.join(f'1   vport   {o["vlan"]}   {o["vlan"]}   {o["vlan"]}   Active\n' for o in onus if o['vlan']))
+                          + ''.join(f'Interface gpon-onu_{k}\n1   vport   {o["vlan"]}   {o["vlan"]}   {o["vlan"]}   Active\n' for k, o in onus if o['vlan']))
             return
         if linha.startswith(('show running-config-interface', 'show running-config interface', 'show onu running config')):
             self.escrever(f'interface {linha.split()[-1]}\n  tcont 1 profile INTERNET\n  wan-ip 1 mode pppoe username fulano password segredo123\n')

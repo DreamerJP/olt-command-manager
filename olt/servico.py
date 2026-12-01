@@ -31,6 +31,7 @@ from .familias import FAMILIAS
 FAMILIAS_COM_ACOES = ('zte-c600', 'zte-c300', 'huawei-ma5800')
 CAMPOS_AUTOMATICOS = {'pon', 'numero', 'serial', 'tipo', 'vlan', 'frame', 'placa', 'porta'}
 LIMITE_DO_LOTE = 10
+ONUS_PARA_VLAN = 10
 INTERVALO_S = 15
 ESPERA_MAXIMA_S = 300
 INTERVALO_FIRMWARE_S = 20
@@ -415,7 +416,7 @@ class Servico:
         return perfil
 
     def sugerir(self, nome, pon_texto, modelo='', serial=''):
-        """Próximo número livre, VLAN da PON e perfis possíveis para a ONU, o mais usado primeiro."""
+        """Próximo número livre, VLAN da PON e perfis possíveis para a ONU, o cadastrado para ela primeiro."""
         olt = self._olt(nome)
         familia = olt['familia']
         pon = _pon(pon_texto)
@@ -429,11 +430,12 @@ class Servico:
                 vlans = leituras.vlans_de_servico(familia, self._ler(sessao, f'display service-port port {pon_texto}'))
             else:
                 # A C600 só lista porta de serviço por ONU: bastam algumas da PON.
-                online = [p for p, fase in leituras.estados_da_pon(estados).items() if fase.lower() == 'working'][:3]
+                online = [p for p, fase in leituras.estados_da_pon(estados).items() if fase.lower() == 'working'][:ONUS_PARA_VLAN]
                 vlans = []
                 for posicao in online:
                     vlans += leituras.vlans_de_servico(familia, self._ler(
                         sessao, f'show service-port interface vport-{posicao.replace(":", ".")}:1'))
+        por_vlan = leituras.onus_por_vlan(vlans)
         provedor = self._provedor()
         regra = regra_da_onu(provedor['regras'], nome, modelo, serial)
         da_familia = [p for p in provedor['perfis'] if p.get('familia') == familia]
@@ -444,7 +446,8 @@ class Servico:
                    'sugerido': bool(regra) and p['nome'] in regra['perfis']}
                   for p in sorted(da_familia, key=lambda p: nomes.index(p['nome']))]
         return {'numero': leituras.primeiro_livre(familia, ocupados), 'ocupadas': len(ocupados),
-                'limite': 128, 'vlan': leituras.vlan_mais_comum(vlans), 'perfis': perfis,
+                'limite': 128, 'vlan': por_vlan[0][0] if por_vlan else None, 'por_vlan': por_vlan,
+                'onus_lidas': len({onu for onu, _ in vlans}), 'perfis': perfis,
                 'regra_do_modelo': bool(regra) and regra.get('modelo') != '*'}
 
     def autorizar(self, nome, pon_texto, numero, serial, nome_perfil, vlan, campos, executar=False,

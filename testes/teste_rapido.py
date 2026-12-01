@@ -136,6 +136,10 @@ conferir('firmware: campo vazio não puxa a linha de baixo', alteracoes.ler_firm
 porta = leituras.porta_huawei('  Port state                   Online\n  Last down cause              \n  Last up time                 -\n')
 conferir('porta Huawei: campo vazio não puxa a linha de baixo', porta['ativa'] and porta['causa'] == '', str(porta))
 
+LINHA_PPPOE = 'wan-ip 1 ipv4 mode pppoe username u password {} vlan-profile INT-109 host 1'
+aceita(alteracoes.conferir_alteracao, 'senha PPPoE', [(LINHA_PPPOE.format(s), 'zte-c600', 'autorizar') for s in ['Ab#9$', 'a!b<c>=:~']])
+recusa(alteracoes.conferir_alteracao, 'senha PPPoE', [(LINHA_PPPOE.format(s), 'zte-c600', 'autorizar') for s in ['a?b', 'a b', 'çã', '', 'a;', '"a"b']])
+
 # ---------- roteiros ----------
 perfil = {'nome': 'PONTE', 'familia': 'zte-c600', 'linhas': ['configure terminal', 'interface gpon_olt-{pon}',
           'onu {numero} type {tipo} sn {serial}', 'exit;', 'name {nome}']}
@@ -263,9 +267,13 @@ conferir('esperando Huawei', [(e['pon'], e['serial'], e['modelo']) for e in espe
 PORTAS_C600 = '''ServicePortID  VportName              UserVlan  BeginVid  EndVid  SvlanID  Status
 -----------------------------------------------------------------------------------
 1              vport-1/1/1.2:1        101       101       101     N/A      Active'''
-conferir('VLAN da porta de serviço ZTE', leituras.vlans_de_servico('zte-c600', PORTAS_C600) == [101])
-conferir('VLAN da porta de serviço Huawei', leituras.vlans_de_servico('huawei-ma5800', SERVICOS) == [4010, 4030, 4010, 4010])
-conferir('VLAN da PON ignora voz e rede neutra', leituras.vlan_mais_comum([4030, 770, 770, 4010, 4030]) == 4010)
+conferir('VLAN da porta de serviço ZTE', leituras.vlans_de_servico('zte-c600', 'Interface vport-1/1/1.2:1\n' + PORTAS_C600)
+         == [('vport-1/1/1.2:1', 101)])
+conferir('VLAN da porta de serviço Huawei', leituras.vlans_de_servico('huawei-ma5800', SERVICOS)
+         == [('69', 4010), ('69', 4030), ('7', 4010), ('69', 4010)])
+conferir('VLANs da PON: conta ONUs, a mais usada primeiro, sem voz nem rede neutra', leituras.onus_por_vlan(
+    [('1', 4010), ('1', 4010), ('1', 4030), ('2', 4010), ('3', 4011), ('4', 770)]) == [(4010, 2), (4011, 1)])
+conferir('VLANs da PON sem ONU', leituras.onus_por_vlan([]) == [])
 
 print(f'\n{len(falhas)} falha(s)' + (': ' + ', '.join(falhas) if falhas else ''))
 sys.exit(1 if falhas else 0)

@@ -326,11 +326,15 @@ with tempfile.TemporaryDirectory() as tmp:
     # ---------- autorizar ----------
     sugestao = s.sugerir('C600', '1/2/1', 'AN5506-01-A', 'FHTT0000A009')
     conferir('sugestão: número livre, VLAN da PON e perfil mais usado primeiro',
-             sugestao['numero'] == 2 and sugestao['vlan'] == 201 and [p['nome'] for p in sugestao['perfis']][:3] == ['ROTEADOR', 'PONTE', 'PERIGOSO']
+             sugestao['numero'] == 2 and sugestao['vlan'] == 201
+             and sugestao['por_vlan'] == [(201, 1)] and sugestao['onus_lidas'] == 1 and [p['nome'] for p in sugestao['perfis']][:3] == ['ROTEADOR', 'PONTE', 'PERIGOSO']
              and sugestao['perfis'][0]['campos'] == ['nome', 'pppoe_senha', 'pppoe_usuario'] and sugestao['perfis'][0]['sugerido']
              and not sugestao['perfis'][2]['sugerido'] and sugestao['regra_do_modelo'], str(sugestao))
     conferir('sugestão sem regra do modelo usa a padrão da OLT',
              not s.sugerir('C600', '1/2/1', 'F670L', 'ZTEG00000001')['regra_do_modelo'])
+    sugestao = s.sugerir('C600', '1/9/9')
+    conferir('sugestão em PON sem ONU: sem VLAN e 0 lidas', sugestao['vlan'] is None and sugestao['onus_lidas'] == 0
+             and sugestao['numero'] == 1, str(sugestao))
     sugestao = s.sugerir('Huawei', '0/1/8')
     conferir('sugestão Huawei começa no 0', sugestao['numero'] == 0 and sugestao['vlan'] == 4010, str(sugestao))
 

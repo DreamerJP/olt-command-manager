@@ -5,7 +5,7 @@ const POSICAO = /^(\d{1,2})[/-](\d{1,2})[/-](\d{1,2})[:-](\d{1,3})$/;
 const PON = /^\d{1,2}[/-]\d{1,2}[/-]\d{1,2}$/;
 const SERIAL = /^([A-Za-z0-9]{12}|[0-9A-Fa-f]{16})$/;
 const LIMITE_DO_LOTE = 10;
-const ROTULOS_DE_CAMPO = { nome: 'Nome na OLT', pppoe_usuario: 'Usuário PPPoE', pppoe_senha: 'Senha PPPoE' };
+const ROTULOS_DE_CAMPO = { pppoe_usuario: 'Usuário PPPoE', pppoe_senha: 'Senha PPPoE', nome: 'Nome na OLT' };
 const NOMES_DE_ACAO = { reiniciar: 'Reinício', autorizar: 'Autorização', atualizar: 'Firmware' };
 const RELATORIOS = { repetidas: 'Seriais repetidos', paradas: 'Fora do ar', ocupacao: 'Ocupação das PONs' };
 
@@ -656,6 +656,12 @@ async function prepararAcao(acao, d) {
 
 // ---------- painel: autorizar ----------
 
+function origemDaVlan(s) {
+  if (!s.vlan) return `${quantasOnus(s.onus_lidas)} para comparar na PON`;
+  const outras = s.por_vlan.slice(1, 3).map(([vlan, n]) => `; ${vlan}: ${n}`).join('');
+  return `lida na OLT: ${s.por_vlan[0][1]} de ${quantasOnus(s.onus_lidas)}${outras}`;
+}
+
 async function painelAutorizar(item) {
   const legenda = `${esc(item.olt)}, PON ${esc(item.pon)}${item.modelo ? `, ${esc(item.modelo)}` : ''}`;
   const painel = abrirPainel(`${topoDoPainel(`Autorizar <span class="mono">${copiavel(item.serial)}</span>`, legenda)}
@@ -675,7 +681,7 @@ async function painelAutorizar(item) {
         <div class="cartao opcoes">${s.perfis.map((p, i) => `
           <label class="opcao"><input type="radio" name="perfil" value="${i}" ${i === 0 ? 'checked' : ''}>
             <span>${esc(p.ligacao || p.nome)}</span>
-            <span class="legenda">${esc(p.nome)}${i === 0 && p.sugerido ? (s.regra_do_modelo ? '; mais usado para este aparelho nesta OLT' : '; padrão desta OLT') : ''}</span>
+            <span class="legenda">${esc(p.nome)}${i === 0 && p.sugerido ? (s.regra_do_modelo ? '; padrão cadastrado para este aparelho' : '; padrão cadastrado para esta OLT') : ''}</span>
           </label>`).join('')}
         </div>
       </section>
@@ -686,11 +692,10 @@ async function painelAutorizar(item) {
             <span class="legenda">${s.numero === null ? 'PON cheia' : `primeiro livre; ${s.ocupadas} de ${s.limite} ocupados`}</span></label>
           <label class="campo" id="campo-vlan"><span>VLAN</span>
             <input class="largura-curta" name="vlan" type="number" min="1" max="4094" value="${s.vlan ?? ''}">
-            <span class="legenda">${s.vlan ? 'mais usada na PON' : 'PON sem ONU para comparar'}</span></label>
+            <span class="legenda">${esc(origemDaVlan(s))}</span></label>
           <span id="campos-do-perfil" class="barra topo"></span>
         </div>
         <p class="legenda" id="vlan-fixa" hidden>VLAN fixa no perfil.</p>
-        <p class="legenda" id="formato-campos" hidden></p>
       </section>
       <div class="barra"><button class="botao-destaque" id="conferir" disabled>Conferir comandos</button></div>
       <div id="previa" class="secao"></div>
@@ -715,11 +720,9 @@ async function painelAutorizar(item) {
     const campos = [...p.campos].sort((a, b) => (ordem.indexOf(a) + 1 || 99) - (ordem.indexOf(b) + 1 || 99));
     $('#campos-do-perfil').innerHTML = campos.map(c => `
       <label class="campo"><span>${esc(ROTULOS_DE_CAMPO[c] || c.replace(/_/g, ' '))}</span>
-        <input class="largura-media" name="campo-${esc(c)}" type="${c.includes('senha') ? 'password' : 'text'}" pattern="[\\w.@\\-]{1,64}" required></label>`).join('');
-    const rotulos = campos.map(c => ROTULOS_DE_CAMPO[c] || c.replace(/_/g, ' '));
-    const lista = rotulos.length > 1 ? `${rotulos.slice(0, -1).join(', ')} e ${rotulos.at(-1)}` : rotulos[0];
-    $('#formato-campos').textContent = campos.length ? `${lista}: letras, números e . - _ @, sem espaço.` : '';
-    $('#formato-campos').hidden = !campos.length;
+        <input class="largura-media" name="campo-${esc(c)}" ${c.includes('senha')
+          ? 'type="password" pattern="[!#-:&lt;-&gt;@-~]{1,64}" title="Sem espaço, acento, aspas, ? ou ;"'
+          : 'type="text" pattern="[\\w.@\\-]{1,64}" title="Letras, números e . - _ @"'} required></label>`).join('');
     // O nome gravado na OLT é o login PPPoE: acompanha o usuário até ser trocado à mão.
     const nome = form['campo-nome'];
     const usuario = form['campo-pppoe_usuario'];

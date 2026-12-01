@@ -14,6 +14,8 @@ POSICAO = re.compile(r'(\d{1,2})[/-](\d{1,2})[/-](\d{1,2})[:-](\d{1,3})')
 SERIAL = r'[A-Za-z0-9]{12}|[0-9A-Fa-f]{16}'
 VLAN = r'\d{1,4}'
 NOME = r'[\w.@-]{1,64}'
+# Sem "?" (a OLT abre a ajuda no meio da linha), aspas (delimitam texto) e ";" (sai do fim da linha do perfil).
+SENHA = r'[!#-:<->@-~]{1,64}'
 PERFIL = r'[\w-]{1,32}'
 ARQUIVO = r'[\w.-]{1,64}'
 
@@ -45,7 +47,7 @@ LINHAS_DE_ALTERACAO = {
             rf'service-port \d user-vlan {VLAN} vlan {VLAN}',
             rf'vlan port eth_0/\d mode tag vlan {VLAN}',
             rf'service \d gemport \d vlan {VLAN}',
-            rf'wan-ip( \d)? ipv4 mode pppoe username {NOME} password \S{{1,64}} vlan-profile {PERFIL} host \d',
+            rf'wan-ip( \d)? ipv4 mode pppoe username {NOME} password {SENHA} vlan-profile {PERFIL} host \d',
             r'security-mgmt \d state enable( mode forward)?( ingress-type (iphost \d|wan))? protocol web',
         ],
         'zte-c300': [
@@ -57,7 +59,7 @@ LINHAS_DE_ALTERACAO = {
             rf'service-port \d vport \d user-vlan {VLAN} vlan {VLAN}',
             rf'service {PERFIL} gemport \d( cos \d)? vlan {VLAN}',
             rf'vlan port eth_0/\d mode tag vlan {VLAN}',
-            rf'wan-ip \d mode pppoe username {NOME} password \S{{1,64}} vlan-profile {PERFIL} host \d',
+            rf'wan-ip \d mode pppoe username {NOME} password {SENHA} vlan-profile {PERFIL} host \d',
             r'security-mng \d state enable( mode (permit|forward))? ingress-type (iphost \d|wan) protocol web',
         ],
         'huawei-ma5800': [
@@ -65,7 +67,7 @@ LINHAS_DE_ALTERACAO = {
             rf'ont-srvprofile-id \d{{1,5}} desc "?{NOME}"?',
             rf'ont port native-vlan \d{{1,2}} \d{{1,3}} eth \d vlan {VLAN} priority \d',
             rf'ont ipconfig \d{{1,2}} \d{{1,3}} ip-index \d pppoe vlan {VLAN} priority \d '
-            rf'user-account username {NOME} password \S{{1,64}}',
+            rf'user-account username {NOME} password {SENHA}',
             r'ont internet-config \d{1,2} \d{1,3} ip-index \d',
             r'ont wan-config \d{1,2} \d{1,3} ip-index \d profile-id \d{1,5}',
             rf'service-port vlan {VLAN} gpon \d{{1,2}}/\d{{1,2}}/\d{{1,2}} ont \d{{1,3}} gemport \d{{1,3}} '

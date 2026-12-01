@@ -296,23 +296,25 @@ def porta_huawei(saida):
 # ---------- VLAN da PON ----------
 
 def vlans_de_servico(familia, saida):
-    """VLANs das portas de serviço listadas, na ordem em que aparecem."""
+    """[(ONU, VLAN)] das portas de serviço listadas, na ordem em que aparecem."""
     if familia == 'huawei-ma5800':
-        return [int(v) for v in re.findall(r'^\s*\d+\s+(\d+)\s+\S+\s+gpon\s', saida, re.MULTILINE)]
+        return [(onu, int(vlan)) for vlan, onu in re.findall(
+            r'^\s*\d+\s+(\d+)\s+\S+\s+gpon\s+\d+\s*/\s*\d+\s*/\s*\d+\s+(\d+)\s', saida, re.MULTILINE)]
     linhas = saida.splitlines()
     cabecalho = next((linha.split() for linha in linhas if 'BeginVid' in linha.split()), None)
     if not cabecalho:
         return []
     coluna = cabecalho.index('BeginVid')
-    vlans = []
+    vlans, onu = [], ''
     for linha in linhas:
         partes = linha.split()
-        if len(partes) > coluna and partes[0].isdigit() and partes[coluna].isdigit():
-            vlans.append(int(partes[coluna]))
+        if partes[:1] == ['Interface']:
+            onu = partes[-1]
+        elif len(partes) > coluna and partes[0].isdigit() and partes[coluna].isdigit():
+            vlans.append((onu, int(partes[coluna])))
     return vlans
 
 
-def vlan_mais_comum(vlans):
-    """A VLAN da PON é a mais usada pelas ONUs dela; rede neutra e voz ficam de fora."""
-    contagem = collections.Counter(v for v in vlans if v not in VLANS_DE_SERVICO_FIXO)
-    return contagem.most_common(1)[0][0] if contagem else None
+def onus_por_vlan(vlans):
+    """[(VLAN, quantas ONUs)], a mais usada primeiro; rede neutra e voz ficam de fora."""
+    return collections.Counter(vlan for _, vlan in set(vlans) if vlan not in VLANS_DE_SERVICO_FIXO).most_common()

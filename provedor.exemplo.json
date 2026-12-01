@@ -19,7 +19,7 @@
     {
       "nome": "Ponte C600",
       "familia": "zte-c600",
-      "ligacao": "ponte",
+      "ligacao": "Ponte (bridge)",
       "tipo_onu": "F601",
       "linhas": [
         "configure terminal",
@@ -44,7 +44,7 @@
     {
       "nome": "Ponte Huawei",
       "familia": "huawei-ma5800",
-      "ligacao": "ponte",
+      "ligacao": "Ponte (bridge)",
       "linhas": [
         "config",
         "interface gpon {frame}/{placa}",
