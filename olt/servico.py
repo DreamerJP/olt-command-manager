@@ -594,10 +594,16 @@ class Servico:
     # ---------- relatórios ----------
 
     def _ler_pon_zte(self, sessao, familia, pon):
-        base = leituras.onus_da_pon(self._ler(sessao, leituras.consulta_de_onus(familia, pon)))
+        saida = self._ler(sessao, leituras.consulta_de_onus(familia, pon))
+        base = leituras.onus_da_pon(saida)
         if not base:
-            return []
-        estados = leituras.estados_da_pon(self._ler(sessao, leituras.consulta_de_estados(familia, pon)))
+            if leituras.pon_sem_onu_zte(saida):
+                return []
+            raise ErroDaAcao(f'a OLT não devolveu as ONUs da PON {pon}: {saida.strip()[-200:]}; relatório não gerado')
+        saida = self._ler(sessao, leituras.consulta_de_estados(familia, pon))
+        estados = leituras.estados_da_pon(saida)
+        if not estados:
+            raise ErroDaAcao(f'a OLT não devolveu o estado das ONUs da PON {pon}: {saida.strip()[-200:]}; relatório não gerado')
         return [(pon, [{'posicao': p, 'serial': s, 'estado': estados.get(p, '')} for p, s in base])]
 
     def _ler_placa_huawei(self, sessao, familia, placa):

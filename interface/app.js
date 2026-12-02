@@ -996,7 +996,9 @@ TELAS.relatorios = function () {
       </form>
       <div id="relatorio-estado"></div>
       <details class="configuracao" id="tempo-real" ${estado.tempoReal.aberto ? 'open' : ''} ${estado.relatorio ? '' : 'hidden'}>
-        <summary>Ver em tempo real</summary><pre class="comandos"></pre></details>
+        <summary>Ver em tempo real</summary>
+        <div class="tempo-real-pausa" hidden><span></span><button type="button" class="botao-sutil">Ir para o fim</button></div>
+        <pre class="comandos"></pre></details>
       <section class="secao" id="relatorio"></section>
     </div>`;
   const form = $('#form-relatorio');
@@ -1007,28 +1009,74 @@ TELAS.relatorios = function () {
     evento.preventDefault();
     gerarRelatorio(form.tipo.value, form.olt.value, Number(form.dias.value) || 30);
   };
-  Object.assign(estado.tempoReal, { desde: 0, linhas: [] });
+  Object.assign(estado.tempoReal, { desde: 0, linhas: [], pausado: false });
   $('#tempo-real').ontoggle = () => {
     estado.tempoReal.aberto = $('#tempo-real').open;
     acompanharTempoReal();
   };
+  $('#tempo-real pre').onscroll = () => {
+    const visor = estado.tempoReal;
+    const noFim = caixaNoFim($('#tempo-real pre'));
+    if (!noFim && !visor.pausado) {
+      visor.pausado = true;
+      mostrarPausa(0);
+    } else if (noFim && visor.pausado) {
+      retomarTempoReal();
+    }
+  };
+  $('#tempo-real .tempo-real-pausa button').onclick = retomarTempoReal;
   if (estado.relatorio?.lendo) desenharLendoRelatorio();
   else if (estado.relatorio?.dados) desenharRelatorio();
 };
 
-async function lerTempoReal() {
+function caixaNoFim(caixa) {
+  return caixa.scrollHeight - caixa.scrollTop - caixa.clientHeight < 24;
+}
+
+function mostrarPausa(novas, perdidas = false) {
+  const aviso = $('#tempo-real .tempo-real-pausa');
+  if (!aviso) return;
+  aviso.hidden = !estado.tempoReal.pausado;
+  $('span', aviso).textContent = perdidas
+    ? `Pausado; mais de ${LINHAS_DO_VISOR.toLocaleString('pt-BR')} linhas novas, as mais antigas não ficam guardadas.`
+    : `Pausado; ${novas.toLocaleString('pt-BR')} ${novas === 1 ? 'linha nova' : 'linhas novas'}.`;
+}
+
+// Uma leitura por vez: duas ao mesmo tempo, com o mesmo ponto de partida, repetiriam linhas.
+function lerTempoReal() {
+  const visor = estado.tempoReal;
+  visor.leitura = (visor.leitura || Promise.resolve()).then(atualizarTempoReal, atualizarTempoReal);
+  return visor.leitura;
+}
+
+async function atualizarTempoReal() {
   const caixa = $('#tempo-real pre');
   const visor = estado.tempoReal;
+  if (!caixa) return;
   const selecao = getSelection();
-  // Trocar o texto desfaria a seleção de quem está copiando.
-  if (!selecao.isCollapsed && caixa.contains(selecao.anchorNode)) return;
+  // Com a caixa parada (lendo mais acima ou selecionando), o texto não muda: só conta o que chegou.
+  const parada = visor.pausado || (!selecao.isCollapsed && caixa.contains(selecao.anchorNode));
   const r = await window.pywebview.api.tempo_real(visor.desde);
-  if (!caixa.isConnected || (!r.linhas.length && !r.reiniciar)) return;
-  const noFim = caixa.scrollHeight - caixa.scrollTop - caixa.clientHeight < 24;
+  if (!caixa.isConnected) return;
+  if (parada) {
+    mostrarPausa(r.ate - visor.desde, r.reiniciar);
+    return;
+  }
+  if (!r.linhas.length && !r.reiniciar) return;
+  const noFim = r.reiniciar || caixaNoFim(caixa);
   visor.linhas = (r.reiniciar ? r.linhas : visor.linhas.concat(r.linhas)).slice(-LINHAS_DO_VISOR);
   visor.desde = r.ate;
   caixa.textContent = visor.linhas.join('\n');
   if (noFim) caixa.scrollTop = caixa.scrollHeight;
+}
+
+async function retomarTempoReal() {
+  const visor = estado.tempoReal;
+  visor.pausado = false;
+  mostrarPausa(0);
+  await lerTempoReal();
+  const caixa = $('#tempo-real pre');
+  if (caixa && !visor.pausado) caixa.scrollTop = caixa.scrollHeight;
 }
 
 async function acompanharTempoReal() {
@@ -1053,6 +1101,8 @@ function desenharLendoRelatorio() {
   $('#gerar').disabled = true;
   $('#relatorio').innerHTML = '';
   $('#tempo-real').hidden = false;
+  estado.tempoReal.pausado = false;
+  mostrarPausa(0);
   acompanharTempoReal();
 }
 
@@ -1084,7 +1134,9 @@ function linhasDoRelatorio() {
     return ordenar('repetidas', rel.dados.filter(g => passa(g.serial, ...g.copias.map(c => c.posicao))))
       .flatMap(g => g.copias.map((c, i) => ({ ...c, serial: g.serial, situacao: g.situacao, primeira: i === 0, ultima: i === g.copias.length - 1 })));
   }
-  return ordenar('paradas', rel.dados.onus.filter(o => passa(o.serial, o.posicao)));
+  // Sem data de queda, o tempo fora do ar não é conhecido: essas ficam num grupo à parte, no fim.
+  const visiveis = rel.dados.onus.filter(o => passa(o.serial, o.posicao));
+  return [...ordenar('paradas', visiveis.filter(o => o.ultima_queda)), ...ordenar('paradas', visiveis.filter(o => !o.ultima_queda))];
 }
 
 function desenharRelatorio() {
@@ -1107,8 +1159,9 @@ function desenharRelatorio() {
   }
   const repetidas = rel.tipo === 'repetidas';
   const coluna = (chave, rotulo) => titulo(rel.tipo, chave, rotulo);
+  const semData = repetidas ? 0 : rel.dados.onus.filter(o => !o.ultima_queda).length;
   const total = repetidas ? `${rel.dados.length} ${rel.dados.length === 1 ? 'serial' : 'seriais'}, ${rel.dados.reduce((n, g) => n + g.copias.length, 0)} cópias`
-    : quantasOnus(rel.dados.onus.length);
+    : `${quantasOnus(rel.dados.onus.length - semData)} há mais de ${rel.dias} dias; ${semData} sem data de queda na OLT`;
   destino.innerHTML = `
     <div class="cabecalho-secao">
       <div><h2>${esc(RELATORIOS[rel.tipo])}, ${esc(rel.olt)}</h2><span class="legenda">${total}</span></div>
@@ -1139,11 +1192,14 @@ function desenharLinhasDoRelatorio() {
   const rel = estado.relatorio;
   const repetidas = rel.tipo === 'repetidas';
   const linhas = linhasDoRelatorio();
-  $('#linhas-relatorio').innerHTML = linhas.map(l => {
+  const semData = repetidas ? 0 : linhas.filter(l => !l.ultima_queda).length;
+  $('#linhas-relatorio').innerHTML = linhas.map((l, i) => {
     const removida = rel.removidas.has(l.posicao);
     const classes = [removida ? 'removida' : '', repetidas && !l.ultima ? 'dentro' : ''].join(' ');
     const queda = l.ultima_queda || (repetidas ? '' : '<span class="fraco">sem registro na OLT</span>');
-    return `<tr class="${classes}">
+    const grupo = !repetidas && !l.ultima_queda && (i === 0 || linhas[i - 1].ultima_queda)
+      ? `<tr class="grupo"><td colspan="8">Sem data de queda na OLT (${semData}): o tempo fora do ar não é conhecido</td></tr>` : '';
+    return `${grupo}<tr class="${classes}">
       <td class="selecao"><input type="checkbox" data-posicao="${esc(l.posicao)}" ${rel.marcadas.has(l.posicao) ? 'checked' : ''} ${removida ? 'disabled' : ''}
         aria-label="Selecionar ${esc(l.posicao)}"></td>
       ${repetidas ? `<td class="mono">${l.primeira ? copiavel(l.serial, l.posicao) : ''}</td>` : ''}

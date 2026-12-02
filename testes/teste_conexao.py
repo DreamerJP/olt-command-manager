@@ -238,13 +238,19 @@ with tempfile.TemporaryDirectory() as tmp:
     ocupacao = s.ocupacao('C600')
     conferir('ocupação das PONs', ocupacao == {'parcial': None, 'pons': [
         {'pon': '1/2/1', 'ocupadas': 2, 'limite': 128}, {'pon': '1/2/2', 'ocupadas': 1, 'limite': 128}]}, str(ocupacao))
+    for consulta in ('baseinfo', 'state'):
+        c600.erros_na_pon = {('1/2/1', consulta): '%Error 99999: System is busy, please try later.'}
+        erro = erro_de(s.ocupacao, 'C600')
+        conferir(f'ZTE: erro desconhecido na consulta {consulta} da PON não vira relatório incompleto',
+                 isinstance(erro, ErroDaAcao) and '1/2/1' in str(erro), repr(erro))
+    c600.erros_na_pon = {}
 
     def cancelar_ao_ver(trecho):
         """(avisar, parar) que cancelam assim que o progresso mostra o trecho."""
         vistos = []
         return vistos.append, lambda: any(trecho in v['texto'] for v in vistos)
 
-    parcial = {'assunto': 'PONs', 'lidas': 1, 'total': 2}
+    parcial = {'assunto': 'PONs', 'lidas': 1, 'total': 4}
     ocupacao = s.ocupacao('C600', *cancelar_ao_ver('PON 1/2/1'))
     conferir('ocupação cancelada mostra as PONs já lidas', ocupacao == {
         'parcial': parcial, 'pons': [{'pon': '1/2/1', 'ocupadas': 2, 'limite': 128}]}, str(ocupacao))
@@ -256,7 +262,7 @@ with tempfile.TemporaryDirectory() as tmp:
     c600.onus['1/2/1:8'] = {'serial': 'ZTEGC0000008', 'vlan': 201, 'nome': '', 'fora': True}
     paradas = s.paradas('C600', 30, *cancelar_ao_ver('última queda de 1/2/1:9'))
     conferir('fora do ar cancelado: só as ONUs com a queda já lida', [o['posicao'] for o in paradas['onus']] == ['1/2/1:9']
-             and paradas['parcial'] == {'assunto': 'PONs', 'lidas': 0, 'total': 2}, str(paradas))
+             and paradas['parcial'] == {'assunto': 'PONs', 'lidas': 0, 'total': 4}, str(paradas))
     c600.onus['1/2/2:8'] = {'serial': 'ZTEGC0000008', 'vlan': 201, 'nome': '', 'fora': True}
     repetidas = s.repetidas('C600', *cancelar_ao_ver('última queda de 1/2/1:8'))
     quedas = {c['posicao']: c['ultima_queda'] for g in repetidas['grupos'] for c in g['copias']}

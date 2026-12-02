@@ -82,6 +82,7 @@ class OltSimulada:
                          '1/2/2:3': {'serial': 'ZTEGC0000001', 'vlan': 202, 'nome': 'antiga', 'fora': True}}
             self.servicos = {}
             self.uncfg = [('1/2/1', 'FHTT0000A009', 'AN5506-01-A')]
+            self.erros_na_pon = {}   # (pon, 'state' ou 'baseinfo') -> resposta de erro
         self.firmware = {'fabricante': 'ZTEG', 'modelo': 'F601V7.0', 'versao': 'V7.0.10P1N24'}
         self.respostas = []
         self.executadas = []      # linhas que a OLT recebeu com Enter
@@ -315,22 +316,28 @@ class _Shell:
                           f'  Serial number:        {onu["serial"]}\n  ONU Distance:         1234m\n'
                           '  Authpass Time          OfflineTime             Cause\n' + historico)
             return
-        achado = re.fullmatch(r'show gpon onu state gpon(?:_olt-|-olt_)(\S+)', linha)
+        achado = re.fullmatch(r'show gpon onu (state|baseinfo) gpon(?:_olt-|-olt_)(\S+)', linha)
         if achado:
-            self.escrever('OnuIndex   Admin State  OMCC State  Phase State  Channel\n'
-                          + ''.join(f'{k}   enable   enable   {self.fase(o)}   1(GPON)\n'
-                                    for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == achado.group(1)))
+            consulta, pon = achado.groups()
+            da_pon = [(k, o) for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == pon]
+            if (pon, consulta) in olt.erros_na_pon:
+                self.escrever(olt.erros_na_pon[(pon, consulta)] + '\n')
+            elif pon.startswith('1/10/'):
+                self.escrever(' ' * 20 + "^\n%Error 140303: Invalid input detected at '^' marker.\n")
+            elif not da_pon:
+                self.escrever('%Error 230285: No related information to show.\n')
+            elif consulta == 'state':
+                self.escrever('OnuIndex   Admin State  OMCC State  Phase State  Channel\n'
+                              + ''.join(f'{k}   enable   enable   {self.fase(o)}   1(GPON)\n' for k, o in da_pon))
+            else:
+                self.escrever(''.join(f'gpon_onu-{k}    F601        sn      SN:{o["serial"]}         ready\n' for k, o in da_pon))
             return
         if linha == 'show card':
             self.escrever('Shelf Slot CfgType CardName     Port HardVer Status\n'
                           '---------------------------------------------------\n'
-                          '1     2    GFGH    GFGH         2    V1.0.0  INSERVICE\n'
+                          '1     2    GFGH    GFGH         3    V1.0.0  INSERVICE\n'
+                          '1     10   SFUQ    SFUQ         1    V1.0.0  INSERVICE\n'
                           '1     11   SFUQ                 4            OFFLINE\n')
-            return
-        achado = re.fullmatch(r'show gpon onu baseinfo gpon(?:_olt-|-olt_)(\S+)', linha)
-        if achado:
-            self.escrever(''.join(f'gpon_onu-{k}    F601        sn      SN:{o["serial"]}         ready\n'
-                                  for k, o in olt.onus.items() if k.rsplit(':', 1)[0] == achado.group(1)))
             return
         achado = re.fullmatch(r'show service-port interface (?:vport-(\S+)\.(\d+):1|gpon-olt_(\S+))', linha)
         if achado:

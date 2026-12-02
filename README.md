@@ -7,7 +7,7 @@ Programa para o suporte de um provedor de fibra autorizar, consultar, reiniciar,
 - **Início**: busca uma ONU pelo serial em todas as OLTs, com todas as posições em que está gravada, ou abre uma posição, e lista as ONUs esperando autorização em todas as OLTs, com o modelo real quando a OLT informa.
 - **Autorizar**: sugere o tipo de ligação pelo modelo e pela OLT, o primeiro número livre da PON e a VLAN mais usada nela. Se o serial já estiver gravado em outra posição, mostra esses registros antigos para remover; na mesma OLT, a autorização espera a remoção.
 - **ONU**: estado, aparelho, firmware, sinal, distância, quedas, MACs atrás dela e a configuração gravada; reiniciar, atualizar firmware e remover. Se o serial estiver em mais de uma posição, lista todas, em todas as OLTs, para remover até 10 por vez. Depois de reiniciar, autorizar ou atualizar, a volta da ONU é acompanhada em segundo plano, na lateral.
-- **Relatórios**: seriais autorizados em mais de uma posição, com as cópias fora do ar já marcadas quando há uma cópia online; ONUs fora do ar há mais de N dias; ocupação das PONs. As ONUs marcadas saem até 10 por vez.
+- **Relatórios**: seriais autorizados em mais de uma posição, com as cópias fora do ar já marcadas quando há uma cópia online; ONUs fora do ar há mais de N dias, com as que a OLT não informa a data de queda num grupo à parte; ocupação das PONs. As ONUs marcadas saem até 10 por vez.
 - **Registro**: o que este computador alterou, com a configuração anterior de cada ONU removida, busca por período, OLT e serial. Um arquivo por mês em `%USERPROFILE%\OLT Manager\registro`, sem limpeza automática.
 
 ## OLTs suportadas

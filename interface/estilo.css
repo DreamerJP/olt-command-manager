@@ -233,6 +233,8 @@ td .link { line-height: 20px; }
 td.quebra { white-space: normal; }
 tr.dentro td { border-bottom-color: transparent; }
 tr.linha-detalhe td { height: auto; padding: 0 12px 12px; white-space: normal; }
+tr.grupo td { height: 32px; color: var(--texto-2); font-size: 12px; background: var(--solido); }
+tbody tr.grupo:hover td { background: var(--solido); }
 tr.removida td { color: var(--texto-3); text-decoration: line-through; }
 
 /* ---------- progresso ---------- */
@@ -302,6 +304,8 @@ pre.comandos {
 
 details.configuracao summary { cursor: default; color: var(--texto-2); }
 details.configuracao pre { margin-top: 8px; }
+.tempo-real-pausa { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--texto-2); }
+.tempo-real-pausa[hidden] { display: none; }
 
 /* ---------- ocupação ---------- */
 

@@ -98,6 +98,12 @@ def consulta_de_estados(familia, pon):
     raise ComandoRecusado(f'leitura da PON não existe para a família {familia}')
 
 
+def pon_sem_onu_zte(saida):
+    """PON vazia ou porta que não é PON (uplink), pelas duas respostas que a ZTE dá a elas.
+    Qualquer outro erro não prova que a PON está vazia."""
+    return bool(re.search(r'No related information to show|Invalid input detected', saida))
+
+
 def onus_da_pon(saida):
     """[(posição, serial)] da consulta de ONUs da PON (ZTE)."""
     return re.findall(r'gpon[_-]onu[-_](\d+/\d+/\d+:\d+)\s+\S+\s+\S+\s+SN:(\S+)', saida)
