@@ -459,6 +459,44 @@ with tempfile.TemporaryDirectory() as tmp:
                            {'olt': 'C600', 'posicao': '1/2/1:5', 'serial': 'ZTEGC0000005'}], executar=True)
     conferir('lote: serial errado fica de fora e o certo sai', 'erro' in lote[0] and lote[1].get('removida')
              and alteradas(c600, antes) == ['configure terminal', 'interface gpon_olt-1/2/1', 'no onu 5'], f'{lote} {alteradas(c600, antes)}')
+    conferir('lote: registro gravado sem aviso', lote[1].get('sem_registro') == '', str(lote[1]))
+
+    registrar = s._registrar
+
+    def registro_travado(prefixo):
+        def falhar(olt, acao, texto):
+            if acao.startswith(prefixo):
+                raise PermissionError(13, 'arquivo travado')
+            registrar(olt, acao, texto)
+        return falhar
+
+    def gravar_onu(posicao, serial):
+        c600.onus[posicao] = {'serial': serial, 'vlan': 201, 'nome': 'teste'}
+
+    gravar_onu('1/2/1:6', 'ZTEGC0000006')
+    s._registrar = registro_travado('configuração antes')
+    antes = len(c600.executadas)
+    erro = erro_de(s.remover, 'C600', '1/2/1:6', 'ZTEGC0000006', executar=True)
+    conferir('registro travado antes de remover: não remove e diz por quê', 'não removida' in str(erro)
+             and not alteradas(c600, antes) and '1/2/1:6' in c600.onus, repr(erro))
+    s._registrar = registro_travado('remover')
+    r = s.remover('C600', '1/2/1:6', 'ZTEGC0000006', executar=True)
+    conferir('registro travado depois de remover: dada como removida, com o motivo', r['removida']
+             and 'arquivo travado' in r['sem_registro'] and '1/2/1:6' not in c600.onus, str(r))
+    gravar_onu('1/2/1:6', 'ZTEGC0000006')
+    lote = s.remover_lote([{'olt': 'C600', 'posicao': '1/2/1:6', 'serial': 'ZTEGC0000006'}], executar=True)
+    conferir('registro travado no lote: removida, não erro', lote[0].get('removida') and 'erro' not in lote[0]
+             and 'arquivo travado' in lote[0]['sem_registro'], str(lote))
+    gravar_onu('1/2/1:6', 'ZTEGC0000006')
+    c600.falhar_em = 'no onu'
+    erro = erro_de(s.remover, 'C600', '1/2/1:6', 'ZTEGC0000006', executar=True)
+    conferir('OLT recusa e registro travado: erro da OLT aparece primeiro', not str(erro).startswith('[Errno')
+             and 'Também não foi anotado no registro' in str(erro), repr(erro))
+    c600.falhar_em = None
+    s._registrar = registrar
+    r = s.remover('C600', '1/2/1:6', 'ZTEGC0000006', executar=True)
+    conferir('registro de volta: remove sem aviso', r['removida'] and r['sem_registro'] == ''
+             and 'remover 1/2/1:6 ZTEGC0000006' in texto_do_registro(pasta), str(r))
 
     # ---------- firmware ----------
     previa = s.atualizar('C600', '1/2/1:1', 'ZTEGC0000001')
@@ -534,6 +572,30 @@ with tempfile.TemporaryDirectory() as tmp:
     while time.monotonic() - inicio < 10 and not p.acompanhamentos()['ok'][0]['fim']:
         time.sleep(0.2)
     conferir('acompanhamento encerrado a pedido', p.acompanhamentos()['ok'][0]['fim'] == 'encerrado', str(p.acompanhamentos()))
+
+    conferir('erro inesperado vira mensagem', p._chamar(lambda: {}['x']) == {'erro': "erro inesperado (KeyError): 'x'"})
+    conferir('chamada normal segue igual', p._chamar(lambda: 1) == {'ok': 1})
+    acompanhar = p._servico.acompanhar
+
+    def quebrar(*_args):
+        raise KeyError('teste')
+    p._servico.acompanhar = quebrar
+    numero = p._acompanhar('reiniciar', 'C300', '1/2/1:5', 'ZTEGC0000005')
+    inicio = time.monotonic()
+    while time.monotonic() - inicio < 5 and not next(a for a in p.acompanhamentos()['ok'] if a['id'] == numero)['fim']:
+        time.sleep(0.1)
+    item = next(a for a in p.acompanhamentos()['ok'] if a['id'] == numero)
+    conferir('acompanhamento com erro inesperado termina e pode ser dispensado', item['fim'] == 'erro'
+             and 'erro inesperado' in item['situacao'], str(item))
+    p.dispensar_acompanhamento(numero)
+    conferir('acompanhamento dispensado', all(a['id'] != numero for a in p.acompanhamentos()['ok']))
+    p._servico.acompanhar = acompanhar
+    for conteudo, esperado in [('[]', 'começar com {'), ('{"olts": ["OLT-1"]}', 'OLT 1 do arquivo do provedor precisa estar entre')]:
+        torto = pasta / 'provedor-torto.json'
+        torto.write_text(conteudo, encoding='utf-8')
+        resposta = Ponte(torto).inicio()
+        conferir(f'arquivo do provedor torto ({conteudo}) explica o erro', esperado in resposta.get('erro', ''), str(resposta))
+    conferir('arquivo do provedor certo abre', 'ok' in p.inicio() and 'erro' not in p.inicio())
 
     # ---------- tudo o que chegou às OLTs passou pela trava ----------
     for nome, olt, familia in [('C300', c300, 'zte-c300'), ('C600', c600, 'zte-c600'), ('Huawei', hw, 'huawei-ma5800')]:

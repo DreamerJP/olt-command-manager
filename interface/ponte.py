@@ -52,6 +52,8 @@ class Ponte:
             return {'erro': str(erro), 'senha': {'olt': erro.olt, 'tipo': erro.tipo}}
         except ERROS_ESPERADOS as erro:
             return {'erro': str(erro) or erro.__class__.__name__}
+        except Exception as erro:
+            return {'erro': f'erro inesperado ({erro.__class__.__name__}): {erro}'}
 
     def _longa(self, funcao, *args, **kwargs):
         """Leitura que pode ser cancelada pela janela."""

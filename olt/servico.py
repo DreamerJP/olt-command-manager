@@ -63,6 +63,10 @@ def _posicao_texto(posicao):
     return f'{a}/{b}/{c}:{numero}'
 
 
+def _sem_registro(motivo):
+    return f' Também não foi anotado no registro ({motivo}).' if motivo else ''
+
+
 def _pon(texto):
     achado = re.fullmatch(r'(\d{1,2})[/-](\d{1,2})[/-](\d{1,2})', texto.strip())
     if not achado:
@@ -140,6 +144,15 @@ class Servico:
         pasta.mkdir(parents=True, exist_ok=True)
         with (pasta / f'{agora:%Y-%m}.txt').open('a', encoding='utf-8') as registro:
             registro.write(f'\n===== {agora:{FORMATO_DO_REGISTRO}} | {olt["nome"]} | {acao}\n{texto.rstrip()}\n')
+
+    def _anotar(self, olt, acao, texto):
+        """Registro do que a OLT já executou: o arquivo falhar não desfaz a ação, então
+        vira o motivo devolvido à tela em vez de erro."""
+        try:
+            self._registrar(olt, acao, texto)
+            return ''
+        except OSError as erro:
+            return str(erro)
 
     def _em_todas(self, funcao, parar=_nunca):
         """Roda funcao(olt) em todas as OLTs com ações e senha guardada, ao mesmo tempo.
@@ -482,11 +495,12 @@ class Servico:
             try:
                 sessao.executar_roteiro(passos, 'autorizar')
             except ERROS_DE_CONEXAO as erro:
-                self._registrar(olt, f'autorizar {_posicao_texto(posicao)} FALHOU', str(erro))
-                raise ErroDaAcao(f'{erro}. A ONU pode ter ficado com parte da configuração.') from None
-        self._registrar(olt, f'autorizar {_posicao_texto(posicao)} {serial_em_texto(serial)} perfil {nome_perfil}',
-                        '\n'.join(l for _, l in passos))
-        resultado = {'linhas': linhas, 'posicao': _posicao_texto(posicao)}
+                motivo = self._anotar(olt, f'autorizar {_posicao_texto(posicao)} FALHOU', str(erro))
+                raise ErroDaAcao(f'{erro}. A ONU pode ter ficado com parte da configuração.'
+                                 + _sem_registro(motivo)) from None
+        motivo = self._anotar(olt, f'autorizar {_posicao_texto(posicao)} {serial_em_texto(serial)} perfil {nome_perfil}',
+                              '\n'.join(l for _, l in passos))
+        resultado = {'linhas': linhas, 'posicao': _posicao_texto(posicao), 'sem_registro': motivo}
         if acompanhar:
             resultado.update(self.acompanhar(nome, _posicao_texto(posicao), False, avisar))
         return resultado
@@ -505,8 +519,8 @@ class Servico:
             if not estado['online']:
                 raise ErroDaAcao('a ONU não está online')
             sessao.executar_roteiro(passos, 'reiniciar', PERGUNTA_DE_REINICIO)
-        self._registrar(olt, f'reiniciar {posicao_texto} {serial_em_texto(serial)}', '\n'.join(l for _, l in passos))
-        resultado = {'linhas': [l for _, l in passos]}
+        motivo = self._anotar(olt, f'reiniciar {posicao_texto} {serial_em_texto(serial)}', '\n'.join(l for _, l in passos))
+        resultado = {'linhas': [l for _, l in passos], 'sem_registro': motivo}
         if acompanhar:
             resultado.update(self.acompanhar(nome, posicao_texto, True, avisar))
         return resultado
@@ -529,17 +543,21 @@ class Servico:
             if not executar:
                 return {'linhas': [l for _, l in passos]}
             configuracao = '\n'.join(self._ler(sessao, linha) for linha in consultas_de_configuracao(familia, posicao))
-            self._registrar(olt, f'configuração antes de remover {posicao_texto} {serial_em_texto(serial)}', configuracao)
+            try:
+                self._registrar(olt, f'configuração antes de remover {posicao_texto} {serial_em_texto(serial)}', configuracao)
+            except OSError as erro:
+                raise ErroDaAcao(f'não removida: não foi possível guardar a configuração anterior ({erro})') from None
             try:
                 sessao.executar_roteiro(passos, 'remover', PERGUNTA_DE_REMOCAO)
             except ERROS_DE_CONEXAO as erro:
-                self._registrar(olt, f'remover {posicao_texto} FALHOU', str(erro))
-                raise
+                motivo = self._anotar(olt, f'remover {posicao_texto} FALHOU', str(erro))
+                raise ErroDaAcao(f'{erro}{_sem_registro(motivo)}') from None
             depois = ler_estado(familia, self._ler(sessao, consulta_de_estado(familia, posicao)))
-        self._registrar(olt, f'remover {posicao_texto} {serial_em_texto(serial)}', '\n'.join(l for _, l in passos))
+        motivo = self._anotar(olt, f'remover {posicao_texto} {serial_em_texto(serial)}', '\n'.join(l for _, l in passos))
         if depois['serial']:
-            raise ErroDaAcao(f'a posição ainda mostra a ONU {serial_em_texto(depois["serial"])}; conferir na OLT')
-        return {'linhas': [l for _, l in passos], 'removida': True}
+            raise ErroDaAcao(f'a posição ainda mostra a ONU {serial_em_texto(depois["serial"])}; conferir na OLT'
+                             + _sem_registro(motivo))
+        return {'linhas': [l for _, l in passos], 'removida': True, 'sem_registro': motivo}
 
     def remover_lote(self, itens, executar=False, avisar=_nada):
         """Até 10 ONUs, cada uma conferida pelo serial como numa remoção avulsa."""
@@ -586,7 +604,7 @@ class Servico:
             if not executar:
                 return resumo
             sessao.executar_roteiro(passos, 'atualizar', PERGUNTA_DE_ATUALIZACAO)
-        self._registrar(olt, f'atualizar {posicao_texto} {serial_em_texto(serial)}', passos[0][1])
+        resumo['sem_registro'] = self._anotar(olt, f'atualizar {posicao_texto} {serial_em_texto(serial)}', passos[0][1])
         if acompanhar:
             resumo.update(self.acompanhar_firmware(nome, posicao_texto, avisar))
         return resumo

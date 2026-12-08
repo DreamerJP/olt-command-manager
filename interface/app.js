@@ -163,10 +163,15 @@ function comandosDeRemocao() {
   };
 }
 
+function semRegistro(motivo) {
+  return motivo ? mensagem(`Feito na OLT, mas não anotado no registro: ${motivo}`, true) : '';
+}
+
 function resultadoDaRemocao(itens) {
   const removidas = itens.filter(i => i.removida).length;
   const comErro = itens.length - removidas;
   return (removidas ? mensagem(`${quantasOnus(removidas)} ${removidas === 1 ? 'removida' : 'removidas'} da OLT.`) : '')
+    + semRegistro(itens.find(i => i.sem_registro)?.sem_registro)
     + (comErro ? mensagem(`${quantasOnus(comErro)} sem confirmação de remoção. Motivo na coluna Resultado.`, true) : '');
 }
 
@@ -679,13 +684,13 @@ async function executarAcao(acao, d) {
   const r = await api(acao, d.olt, d.posicao, d.serial, true);
   if (r.erro) { area.innerHTML = mensagem(r.erro, true); travar(false); return; }
   if (acao === 'remover') {
-    area.innerHTML = mensagem('ONU removida da OLT.');
+    area.innerHTML = mensagem('ONU removida da OLT.') + semRegistro(r.ok.sem_registro);
     AO_REMOVER.forEach(funcao => funcao(d.olt, d.posicao));
     estado.esperando = null;
     if (area.isConnected) encerrarAcoes();
     return;
   }
-  area.innerHTML = mensagem('Comando enviado. ONU em acompanhamento.');
+  area.innerHTML = mensagem('Comando enviado. ONU em acompanhamento.') + semRegistro(r.ok.sem_registro);
   atualizarAcompanhamentos();
 }
 
@@ -816,7 +821,7 @@ async function painelAutorizar(item) {
     }
     atualizarAcompanhamentos();
     if (!form.isConnected) return;
-    resultado.innerHTML = `${mensagem(`Autorizada em ${fim.ok.posicao}. ONU em acompanhamento.`)}
+    resultado.innerHTML = `${mensagem(`Autorizada em ${fim.ok.posicao}. ONU em acompanhamento.`)}${semRegistro(fim.ok.sem_registro)}
       <div class="barra"><button type="button" class="botao" id="ver-onu">Detalhes da ONU</button></div>`;
     $('#ver-onu').onclick = () => painelOnu(item.olt, fim.ok.posicao);
   };
@@ -850,7 +855,7 @@ async function procurarRegistrosAntigos(item, bloquear) {
       <div class="cartao"><table><thead><tr><th>OLT</th><th>Posição</th><th>Estado</th><th>Resultado</th><th class="acao"></th></tr></thead><tbody>${achadas.map((a, i) => `
         <tr class="${a.situacao === 'removida' ? 'removida' : ''}"><td>${esc(a.olt)}</td>
         <td class="mono">${esc(a.posicao)}</td><td>${esc(estadoLegivel(a.estado))}</td>
-        <td class="quebra ${a.erro ? 'critico' : ''}">${esc(a.situacao)}</td>
+        <td class="quebra ${a.erro ? 'critico' : ''}">${esc(a.situacao)}${a.semRegistro ? `<span class="critico">, não anotada no registro: ${esc(a.semRegistro)}</span>` : ''}</td>
         <td class="acao">${a.situacao === 'removida' ? '' : `<button class="botao" data-remover="${i}" ${a.situacao === 'removendo' ? 'disabled' : ''}>Remover</button>`}</td></tr>`).join('')}
       </tbody></table></div>` : '') + falhas.map(f => mensagem(`${f.olt}: ${f.erro}`, true)).join('');
     $$('[data-remover]', lista).forEach(b => b.onclick = async () => {
@@ -858,7 +863,7 @@ async function procurarRegistrosAntigos(item, bloquear) {
       Object.assign(a, { situacao: 'removendo', erro: false });
       desenhar();
       const fim = await api('remover', a.olt, a.posicao, item.serial, true);
-      Object.assign(a, fim.erro ? { situacao: fim.erro, erro: true } : { situacao: 'removida', erro: false });
+      Object.assign(a, fim.erro ? { situacao: fim.erro, erro: true } : { situacao: 'removida', erro: false, semRegistro: fim.ok.sem_registro });
       if (!fim.erro) AO_REMOVER.forEach(f => f(a.olt, a.posicao));
       if (!area.isConnected) return;
       desenhar();

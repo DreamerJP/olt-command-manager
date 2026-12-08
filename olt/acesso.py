@@ -42,10 +42,14 @@ def carregar_provedor(caminho):
     except json.JSONDecodeError as erro:
         raise ErroDoProvedor(f'arquivo do provedor com erro na linha {erro.lineno}: {erro.msg}') from None
 
+    if not isinstance(dados, dict):
+        raise ErroDoProvedor('o arquivo do provedor precisa começar com { e ter a lista "olts" dentro')
     olts = dados.get('olts')
     if not isinstance(olts, list) or not olts:
         raise ErroDoProvedor('o arquivo do provedor precisa de uma lista "olts" com pelo menos uma OLT')
     for posicao, olt in enumerate(olts, 1):
+        if not isinstance(olt, dict):
+            raise ErroDoProvedor(f'OLT {posicao} do arquivo do provedor precisa estar entre {{ }}, com nome, família, IP e usuário')
         faltando = [campo for campo in CAMPOS_OBRIGATORIOS if not str(olt.get(campo, '')).strip()]
         if faltando:
             raise ErroDoProvedor(f'OLT {posicao} do arquivo do provedor sem: {", ".join(faltando)}')
