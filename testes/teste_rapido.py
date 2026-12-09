@@ -254,8 +254,17 @@ esperando = leituras.onus_esperando('zte-c600', 'OltIndex            Model      
                                     '-----------------------------------------------------------------------------\n'
                                     'gpon_olt-1/1/1      AN5506-01-A          FHTT0000A009       N/A\n')
 conferir('esperando C600 com modelo', esperando == [{'pon': '1/1/1', 'modelo': 'AN5506-01-A', 'serial': 'FHTT0000A009'}], str(esperando))
-esperando = leituras.onus_esperando('zte-c300', 'gpon-onu_1/3/16:1     ZTEG0000B009     unknown\n')
-conferir('esperando C300 sem modelo', esperando == [{'pon': '1/3/16', 'modelo': '', 'serial': 'ZTEG0000B009'}], str(esperando))
+RESPOSTA_C300 = ('show pon onu uncfg\nOltIndex            Model                SN                 PW         \n'
+                 '-------------------------------------------------------------------------\n'
+                 'gpon-olt_1/3/2      F601V7.0             ZTEGCED29DCC       GCED29DCC  \nOLT_ULLYSES#')
+esperando = leituras.onus_esperando('zte-c300', RESPOSTA_C300)
+conferir('esperando C300 com modelo', esperando == [{'pon': '1/3/2', 'modelo': 'F601V7.0', 'serial': 'ZTEGCED29DCC'}], str(esperando))
+conferir('esperando C300: uma linha de dados', len(leituras.linhas_da_tabela(RESPOSTA_C300)) == 1)
+conferir('esperando sem ONU: nenhuma linha de dados',
+         leituras.linhas_da_tabela('show pon onu uncfg\n%Code 40285 : No related information to show.\nOLT_ULLYSES#') == [])
+ESTRANHA = RESPOSTA_C300.replace('ZTEGCED29DCC', 'ZTEG-CED29')
+conferir('esperando em formato estranho: linha não lida continua contada',
+         len(leituras.linhas_da_tabela(ESTRANHA)) == 1 and leituras.onus_esperando('zte-c300', ESTRANHA) == [])
 esperando = leituras.onus_esperando('huawei-ma5800', '   Number              : 1\n   F/S/P               : 0/2/2\n'
                                     '   Ont SN              : 4857544300A0B0C0 (HWTC-00A0B0C0)\n   Ont EquipmentID     : 010H\n'
                                     '   ----------------------------------------------------------------------------\n'

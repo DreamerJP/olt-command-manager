@@ -228,9 +228,12 @@ class Servico:
         def ler(olt):
             with self._consulta(olt) as sessao:
                 saida = self._ler(sessao, consulta_de_nao_autorizadas(olt['familia']))
+            itens = leituras.onus_esperando(olt['familia'], saida)
+            if olt['familia'].startswith('zte') and len(itens) != len(leituras.linhas_da_tabela(saida)):
+                raise ErroDaAcao('lista de ONUs esperando em formato não reconhecido; nada desta OLT foi mostrado')
             return [{'olt': olt['nome'], 'familia': olt['familia'], **item,
                      'serial': serial_em_texto(item['serial'])}
-                    for item in leituras.onus_esperando(olt['familia'], saida)]
+                    for item in itens]
         onus, falhas = self._em_todas(ler, parar)
         return {'onus': onus, 'falhas': falhas}
 

@@ -149,14 +149,19 @@ def repetidas(onus):
 
 # ---------- ONUs esperando autorização ----------
 
+def linhas_da_tabela(saida):
+    """Linhas de dados depois do tracejado do cabeçalho, sem o prompt."""
+    partes = re.split(r'^\s*-{10,}\s*$', saida, maxsplit=1, flags=re.MULTILINE)
+    if len(partes) < 2:
+        return []
+    return [l for l in partes[1].splitlines() if l.strip() and not re.fullmatch(r'\S+[#>]\s*', l.strip())]
+
+
 def onus_esperando(familia, saida):
-    """[{pon, serial, modelo}]; a C300 não informa o modelo."""
-    if familia == 'zte-c600':
+    """[{pon, serial, modelo}]. A C600 escreve gpon_olt-, a C300 gpon-olt_."""
+    if familia.startswith('zte'):
         return [{'pon': pon, 'modelo': modelo, 'serial': serial}
-                for pon, modelo, serial in re.findall(r'gpon_olt-(\d+/\d+/\d+)\s+(\S+)\s+([A-Za-z0-9]{12})\b', saida)]
-    if familia == 'zte-c300':
-        return [{'pon': pon, 'modelo': '', 'serial': serial}
-                for pon, serial in re.findall(r'gpon-onu_(\d+/\d+/\d+):\d+\s+([A-Za-z0-9]{12})\b', saida)]
+                for pon, modelo, serial in re.findall(r'gpon[_-]olt[_-](\d+/\d+/\d+)\s+(\S+)\s+([A-Za-z0-9]{12})\b', saida)]
     if familia == 'huawei-ma5800':
         itens = []
         for bloco in re.split(r'^\s*-{5,}\s*$|(?=^\s*Number\s*:)', saida, flags=re.MULTILINE):

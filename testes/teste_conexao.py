@@ -165,7 +165,8 @@ with tempfile.TemporaryDirectory() as tmp:
     conferir('esperando C600: modelo real e segunda página lida',
              {'olt': 'C600', 'familia': 'zte-c600', 'pon': '1/2/1', 'modelo': 'AN5506-01-A', 'serial': 'FHTT0000A009'} in por_olt.get('C600', [])
              and len(por_olt['C600']) == 30, str(por_olt.get('C600', [])[-2:]))
-    conferir('esperando C300: serial sem modelo', [(i['pon'], i['serial']) for i in por_olt.get('C300', [])] == [('1/2/1', 'FHTT0000A009')])
+    conferir('esperando C300: serial com modelo', [(i['pon'], i['serial'], i['modelo']) for i in por_olt.get('C300', [])]
+             == [('1/2/1', 'FHTT0000A009', 'AN5506-01-A')], str(por_olt.get('C300')))
     conferir('esperando Huawei: Enter respondido, páginas lidas e serial em texto',
              [i['serial'] for i in por_olt.get('Huawei', [])] == ['HWTCABCD1234', 'ZYXE8C8D8E8F'], str(por_olt.get('Huawei')))
     conferir('esperando: OLT com senha recusada aparece como falha', [f['olt'] for f in resultado['falhas']] == ['Quebrada'],

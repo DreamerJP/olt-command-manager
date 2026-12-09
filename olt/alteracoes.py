@@ -225,7 +225,7 @@ def ler_firmware(saida):
 
 
 def consulta_de_nao_autorizadas(familia):
-    return {'zte-c600': 'show pon onu uncfg', 'zte-c300': 'show gpon onu uncfg',
+    return {'zte-c600': 'show pon onu uncfg', 'zte-c300': 'show pon onu uncfg',
             'huawei-ma5800': 'display ont autofind all'}[familia]
 
 

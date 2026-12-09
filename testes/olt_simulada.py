@@ -289,6 +289,10 @@ class _Shell:
 
     def zte_consulta(self, linha):
         olt = self.olt
+        if linha == 'show pon onu uncfg' and olt.legado:
+            self.escrever('OltIndex            Model                SN                 PW\n' + '-' * 73 + '\n'
+                          + ''.join(f'gpon-olt_{p}      {m}             {s}       N/A\n' for p, s, m in olt.uncfg))
+            return
         if linha == 'show pon onu uncfg':
             self.paginar(['OltIndex            Model                SN                 PW\n' + '-' * 60 + '\n'
                           + ''.join(f'gpon_olt-1/3/{i}      F601                 ZTEGB{i:07d}       N/A\n' for i in range(1, 30)),
