@@ -308,7 +308,7 @@ class Servico:
         familia = olt['familia']
         a, b, c = _pon(pon_texto)
         pon_texto = f'{a}/{b}/{c}'
-        total = {'zte-c600': 7, 'zte-c300': 6}.get(familia, 4)
+        total = {'zte-c600': 8, 'zte-c300': 7}.get(familia, 4)
         etapas = iter(range(1, total + 1))
 
         def ler(sessao, assunto, linha):
@@ -339,8 +339,16 @@ class Servico:
                 onus = [{'posicao': posicao, 'numero': int(posicao.rsplit(':', 1)[1]), 'serial': serial,
                          'modelo': modelos.get(posicao, ''), 'estado': estados.get(posicao, ''),
                          'online': estados.get(posicao, '').lower() == 'working',
-                         'onu_rx': onu_rx.get(posicao), 'olt_rx': olt_rx.get(posicao), 'nome': ''}
+                         'onu_rx': onu_rx.get(posicao), 'olt_rx': olt_rx.get(posicao), 'nome': '', 'ultima_queda': ''}
                         for posicao, serial in leituras.onus_da_pon(base)]
+                if parar():
+                    raise Cancelado
+                avisar({'texto': 'última queda das desligadas', 'atual': next(etapas), 'total': total})
+                for onu in onus:
+                    if not onu['online']:
+                        if parar():
+                            raise Cancelado
+                        onu['ultima_queda'] = self._ultima_queda(sessao, familia, onu['posicao'])
             else:
                 # Alarmes antes de entrar na interface: dentro dela a consulta não existe.
                 alarmes = leituras.alarmes_huawei(ler(sessao, 'alarmes da OLT', 'display alarm active all'), pon_texto)
@@ -352,7 +360,8 @@ class Servico:
                 onus = [{'posicao': f'{pon_texto}:{numero}', 'numero': numero,
                          'serial': serial_em_texto(dados.get('serial', '')), 'modelo': dados.get('modelo', ''),
                          'estado': dados.get('estado', ''), 'online': dados.get('online', False),
-                         'onu_rx': dados.get('onu_rx'), 'olt_rx': olt_rx.get(numero), 'nome': dados.get('nome', '')}
+                         'onu_rx': dados.get('onu_rx'), 'olt_rx': olt_rx.get(numero), 'nome': dados.get('nome', ''),
+                         'ultima_queda': '' if dados.get('online') else dados.get('caiu', '')}
                         for numero, dados in resumo.items()]
         onus.sort(key=lambda o: o['numero'])
         alarmes.sort(key=lambda a: a['quando'], reverse=True)

@@ -524,7 +524,8 @@ class _Shell:
             da_porta = [(int(k.split(':')[1]), o) for k, o in olt.onus.items() if k.split(':')[0] == achado.group(1)]
             estado = 'offline' if olt.fora_do_ar() else 'online'
             self.escrever('  ONT  Run     Last                Last                Last\n  ID   State   UpTime  DownTime  DownCause\n'
-                          + ''.join(f'  {n}    {estado}  2026-11-30 12:05:00 2026-11-30 12:00:00 dying-gasp\n' for n, _ in da_porta)
+                          + ''.join(f'  {n}    offline {o["queda"]}  {o["queda"]} dying-gasp\n' if 'queda' in o else
+                                    f'  {n}    {estado}  2026-11-30 12:05:00 2026-11-30 12:00:00 dying-gasp\n' for n, o in da_porta)
                           + '  ONT        SN        Type          Distance Rx/Tx power  Description\n'
                           + ''.join(f'  {n}  {o["serial"]} EG8041X7-10  2131  -18.41/2.04  {o["nome"]}\n' for n, o in da_porta))
             return

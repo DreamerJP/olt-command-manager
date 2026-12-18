@@ -212,6 +212,12 @@ with tempfile.TemporaryDirectory() as tmp:
              pon['porta'] == {'ativa': True, 'tx': 5.433, 'ultima_queda': '', 'causa': ''}
              and [(o['posicao'], o['online'], o['onu_rx'], o['olt_rx']) for o in pon['onus']] == [('1/2/2:3', False, None, None)]
              and [(a['alarme'], a['numero']) for a in pon['alarmes']] == [('ONU sem energia', 3)] and pon['tem_olt_rx'], str(pon))
+    conferir('PON C600: data da última queda na desligada', pon['onus'][0]['ultima_queda'] == '2026-10-01 08:00:00', str(pon['onus']))
+    pon = s.pon('C600', '1-2-1')
+    conferir('PON C600: online sem data de queda', all(o['ultima_queda'] == '' for o in pon['onus'] if o['online']), str(pon['onus']))
+    pon = s.pon('C300', '1/2/2')
+    conferir('PON C300: data da última queda na desligada', [(o['posicao'], o['ultima_queda']) for o in pon['onus']]
+             == [('1/2/2:3', '2026-10-01 08:00:00')], str(pon['onus']))
     pon = s.pon('C600', '1-2-1')
     conferir('PON C600 escrita com hífen e ONUs em ordem de número', pon['pon'] == '1/2/1'
              and [o['numero'] for o in pon['onus']] == [1, 5] and pon['onus'][0]['onu_rx'] == -21.5, str(pon['onus']))
@@ -300,6 +306,9 @@ with tempfile.TemporaryDirectory() as tmp:
     paradas = s.paradas('Huawei', 30, *cancelar_ao_ver('placa 0/1'))
     conferir('fora do ar Huawei cancelado: mostra a placa já lida', [o['posicao'] for o in paradas['onus']] == ['0/1/8:70']
              and paradas['parcial'] == {'assunto': 'placas', 'lidas': 1, 'total': 2}, str(paradas))
+    pon = s.pon('Huawei', '0/1/8')
+    conferir('PON Huawei: data de queda só na desligada', [(o['posicao'], o['online'], o['ultima_queda']) for o in pon['onus']]
+             == [('0/1/8:69', True, ''), ('0/1/8:70', False, '2026-10-01 08:00:00')], str(pon['onus']))
     hw.placa_ocupada = True
     conferir('falha ao ler a placa da Huawei não vira relatório', 'não devolveu as ONTs' in str(erro_de(s.ocupacao, 'Huawei')))
     hw.placa_ocupada = False

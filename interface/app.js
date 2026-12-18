@@ -208,6 +208,7 @@ const COLUNAS = {
   pon: {
     numero: o => o.numero, serial: o => o.serial, modelo: o => o.modelo, estado: o => estadoLegivel(o.estado),
     onu_rx: o => o.onu_rx, olt_rx: o => o.olt_rx, alarme: o => o.alarme, nome: o => o.nome,
+    queda: o => o.online ? '' : o.ultima_queda || '0000',
   },
   paradas: {
     posicao: o => o.posicao, serial: o => o.serial, estado: o => estadoLegivel(o.estado), queda: o => o.ultima_queda,
@@ -596,10 +597,45 @@ async function lerPon() {
   const r = await api('pon', p.olt, p.pon);
   if (estado.pon !== p) return;
   p.lendo = false;
-  if (r.ok) p.dados = r.ok;
+  if (r.ok) Object.assign(p, { dados: r.ok, marcadas: new Set(), removidas: new Set(), erros: {}, resultado: '' });
   else p.aviso = r.cancelado ? 'Leitura cancelada.' : r.erro;
   if (estado.telaAtual === 'pon') TELAS.pon();
 }
+
+function marcadasDaPon() {
+  const p = estado.pon;
+  return ordenar('pon', p.dados.onus).filter(o => p.marcadas.has(o.posicao)).slice(0, LIMITE_DO_LOTE)
+    .map(o => ({ olt: p.olt, posicao: o.posicao, serial: o.serial }));
+}
+
+async function removerDaPon() {
+  const p = estado.pon;
+  const itens = marcadasDaPon();
+  p.removendo = true;
+  p.resultado = progresso(`Removendo ${quantasOnus(itens.length)}`);
+  if (estado.telaAtual === 'pon') TELAS.pon();
+  const fim = await api('remover_lote', itens, true);
+  p.removendo = false;
+  if (fim.ok) {
+    fim.ok.forEach(i => {
+      p.marcadas.delete(i.posicao);
+      if (i.erro) p.erros[i.posicao] = i.erro;
+      else AO_REMOVER.forEach(funcao => funcao(i.olt, i.posicao));
+    });
+    estado.esperando = null;
+  }
+  p.resultado = fim.erro ? mensagem(fim.erro, true) : resultadoDaRemocao(fim.ok);
+  if (estado.pon === p && estado.telaAtual === 'pon') TELAS.pon();
+}
+
+AO_REMOVER.push((nomeOlt, posicao) => {
+  const p = estado.pon;
+  if (!p?.dados || p.olt !== nomeOlt || !p.dados.onus.some(o => o.posicao === posicao)) return;
+  p.removidas.add(posicao);
+  p.marcadas.delete(posicao);
+  delete p.erros[posicao];
+  if (!p.removendo && estado.telaAtual === 'pon') TELAS.pon();
+});
 
 function sinalNaTabela(valor, de, ate) {
   if (valor === null || valor === undefined) return '';
@@ -625,14 +661,20 @@ TELAS.pon = function () {
         ${porta.ultima_queda ? `<dt>Última queda da porta</dt><dd>${esc(porta.ultima_queda)}${porta.causa ? `, ${esc(porta.causa)}` : ''}</dd>` : ''}
         ${d.alarmes.filter(a => a.numero === null).map(a => `<dt>Alarme da porta</dt>
           <dd class="critico" title="${esc(a.texto)}">${esc(a.alarme)} desde ${esc(a.quando)}</dd>`).join('')}
-        <dt>ONUs</dt><dd>${d.online} online de ${d.onus.length} autorizadas; limite ${d.limite}</dd>
+        <dt>ONUs</dt><dd>${d.online} online de ${d.onus.length - p.removidas.size} autorizadas; limite ${d.limite}</dd>
       </dl>
       <section class="secao">
         <div class="cabecalho-secao"><h2>ONUs</h2>
-          <input id="filtro-pon" class="largura-media" placeholder="Filtrar" value="${esc(p.filtro)}" spellcheck="false"></div>
+          <div class="lado">
+            <input id="filtro-pon" class="largura-media" placeholder="Filtrar" value="${esc(p.filtro)}" spellcheck="false">
+            <span class="legenda" id="marcadas-pon"></span>
+            <button class="botao-destaque" id="remover-da-pon">Remover selecionadas</button>
+          </div></div>
+        <div id="pon-acao" class="secao">${p.resultado}</div>
+        ${VER_COMANDOS}
         <div class="cartao rolagem"><table>
-          <thead><tr>${titulo('pon', 'numero', 'Nº')}${titulo('pon', 'serial', 'Serial')}${titulo('pon', 'modelo', 'Modelo')}
-            ${titulo('pon', 'estado', 'Estado')}${titulo('pon', 'onu_rx', 'Recebido pela ONU')}
+          <thead><tr><th class="selecao"></th>${titulo('pon', 'numero', 'Nº')}${titulo('pon', 'serial', 'Serial')}${titulo('pon', 'modelo', 'Modelo')}
+            ${titulo('pon', 'estado', 'Estado')}${titulo('pon', 'queda', 'Fora do ar desde')}${titulo('pon', 'onu_rx', 'Recebido pela ONU')}
             ${d.tem_olt_rx ? titulo('pon', 'olt_rx', 'Recebido pela OLT') : ''}${titulo('pon', 'alarme', 'Alarme ativo')}
             ${d.familia === 'huawei-ma5800' ? titulo('pon', 'nome', 'Nome na OLT') : ''}</tr></thead>
           <tbody id="linhas-pon"></tbody></table></div>
@@ -651,18 +693,40 @@ TELAS.pon = function () {
     const onus = d.onus.map(o => ({ ...o, alarme: alarmeDa[o.numero]?.alarme }));
     const linhas = ordenar('pon', onus.filter(o => !filtro || [o.posicao, o.serial, o.modelo, o.nome, estadoLegivel(o.estado), o.alarme]
       .some(t => String(t).toLowerCase().includes(filtro))));
-    $('#linhas-pon').innerHTML = linhas.map(o => `
-      <tr><td><button class="link mono" data-abrir="${esc(o.posicao)}">${o.numero}</button></td>
+    $('#linhas-pon').innerHTML = linhas.map(o => {
+      const removida = p.removidas.has(o.posicao);
+      const queda = o.online ? '' : o.ultima_queda ? esc(o.ultima_queda) : '<span class="fraco">sem registro de queda</span>';
+      return `
+      <tr class="${removida ? 'removida' : ''}"><td class="selecao">${o.online ? '' : `<input type="checkbox" data-marcar="${esc(o.posicao)}"
+        ${p.marcadas.has(o.posicao) ? 'checked' : ''} ${removida || p.removendo ? 'disabled' : ''} aria-label="Selecionar ${esc(o.posicao)}">`}</td>
+      <td><button class="link mono" data-abrir="${esc(o.posicao)}">${o.numero}</button></td>
       <td class="mono">${copiavel(o.serial, o.posicao)}</td><td>${esc(o.modelo)}</td>
-      <td class="${o.online ? '' : 'critico'}">${esc(estadoLegivel(o.estado))}</td>
+      <td class="${o.online ? '' : 'critico'}">${removida ? 'removida' : esc(estadoLegivel(o.estado))}
+        ${p.erros[o.posicao] ? `<span class="critico legenda">${esc(p.erros[o.posicao])}</span>` : ''}</td>
+      <td>${queda}</td>
       <td>${sinalNaTabela(o.onu_rx, -8, -27)}</td>
       ${d.tem_olt_rx ? `<td>${sinalNaTabela(o.olt_rx, -8, -28)}</td>` : ''}
       <td>${alarmeDa[o.numero] ? `<span title="${esc(alarmeDa[o.numero].texto)}">${esc(alarmeDa[o.numero].alarme)}
         <span class="legenda">desde ${esc(alarmeDa[o.numero].quando.slice(0, 10))}</span></span>` : ''}</td>
-      ${d.familia === 'huawei-ma5800' ? `<td>${esc(o.nome)}</td>` : ''}</tr>`).join('')
-      || '<tr><td colspan="8" class="vazio">Nada encontrado.</td></tr>';
+      ${d.familia === 'huawei-ma5800' ? `<td>${esc(o.nome)}</td>` : ''}</tr>`;
+    }).join('')
+      || '<tr><td colspan="10" class="vazio">Nada encontrado.</td></tr>';
     $$('#linhas-pon [data-abrir]').forEach(b => b.onclick = () => painelOnu(p.olt, b.dataset.abrir));
+    $$('#linhas-pon [data-marcar]').forEach(c => c.onchange = () => {
+      if (c.checked) p.marcadas.add(c.dataset.marcar); else p.marcadas.delete(c.dataset.marcar);
+      contar();
+    });
+    contar();
   };
+  const montar = comandosDeRemocao();
+  const atualizarComandos = ligarComandos($('[data-comandos]', tela), () => montar(marcadasDaPon()));
+  const contar = () => {
+    const n = p.marcadas.size;
+    $('#marcadas-pon').textContent = `${n} ${n === 1 ? 'selecionada' : 'selecionadas'}; até ${LIMITE_DO_LOTE} por vez`;
+    $('#remover-da-pon').disabled = p.removendo || !n;
+    if (!p.removendo) atualizarComandos();
+  };
+  $('#remover-da-pon').onclick = removerDaPon;
   REDESENHAR.pon = desenharLinhas;
   $('#filtro-pon').oninput = () => { p.filtro = $('#filtro-pon').value; desenharLinhas(); };
   $$('[data-abrir]', tela).forEach(b => b.onclick = () => painelOnu(p.olt, b.dataset.abrir));
